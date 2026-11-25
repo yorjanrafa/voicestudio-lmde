@@ -1,0 +1,60 @@
+[project]
+name = "audio-engine"
+version = "0.1.0"
+description = "VoiceStudio LMDE local DSP and AI audio sidecar"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+    "deepfilternet==0.5.6",
+    "fastapi>=0.115.0",
+    "numpy>=1.26.2,<2.0",
+    "omegaconf>=2.3.0",
+    "onnxruntime>=1.18.0",
+    "packaging>=23.0,<24.0",
+    "pedalboard>=0.9.26",
+    "pyloudnorm>=0.2.0",
+    "resemble-enhance==0.0.1",
+    "rich>=13.7.0",
+    "scipy>=1.11.4,<2.0",
+    "soundfile>=0.12.1",
+    "torch==2.5.1",
+    "torchaudio==2.5.1",
+    "tqdm>=4.66.1",
+    "uvicorn[standard]>=0.34.0",
+    "websockets>=14.0",
+]
+
+[tool.uv]
+package = false
+# Bypass resemble-enhance's pinned training/UI extras (deepspeed, gradio, matplotlib, pandas, old torch/numpy)
+# while keeping upstream model architecture and inference dependencies cleanly declared via uv.
+override-dependencies = [
+    "celluloid ; python_version < '0'",
+    "deepspeed ; python_version < '0'",
+    "gradio ; python_version < '0'",
+    "librosa ; python_version < '0'",
+    "matplotlib ; python_version < '0'",
+    "numpy>=1.26.2,<2.0",
+    "pandas ; python_version < '0'",
+    "ptflops ; python_version < '0'",
+    "resampy ; python_version < '0'",
+    "scipy>=1.11.4,<2.0",
+    "soundfile>=0.12.1",
+    "tabulate ; python_version < '0'",
+    "torch==2.5.1",
+    "torchaudio==2.5.1",
+    "torchvision ; python_version < '0'",
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+torchaudio = { index = "pytorch-cpu" }
+
+[dependency-groups]
+dev = [
+    "httpx2>=2.16.2",
+]

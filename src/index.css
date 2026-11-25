@@ -1,0 +1,371 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: only dark;
+
+  --bg-console: #0d1014;
+  --bg-panel: #141920;
+  --bg-elevated: #1b222c;
+  --border-subtle: #27313f;
+  --border-control: #4e5d73;
+  --text-primary: #f1f5f9;
+  --text-secondary: #94a3b8;
+  --accent-emerald: #34d399;
+  --accent-emerald-bg: #0f2e24;
+  --accent-amber: #fbbf24;
+  --accent-amber-bg: #33250d;
+  --accent-rose: #fb7185;
+  --accent-rose-bg: #36131d;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  min-block-size: 100%;
+  background-color: var(--bg-console);
+  color: var(--text-primary);
+  font-family:
+    "Inter",
+    "Ubuntu",
+    system-ui,
+    -apple-system,
+    sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.studio-mono {
+  font-family:
+    "JetBrains Mono",
+    "Fira Code",
+    ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.studio-control {
+  min-block-size: 36px;
+  border: 1px solid var(--border-control);
+  background-color: var(--bg-elevated);
+  color: var(--text-primary);
+}
+
+.studio-control:focus-visible,
+.studio-select:focus-visible,
+.clip-indicator:focus-visible {
+  outline: 2px solid var(--accent-emerald);
+  outline-offset: 2px;
+}
+
+.studio-select {
+  min-block-size: 38px;
+  border: 1px solid var(--border-control);
+  background-color: var(--bg-elevated);
+  color: var(--text-primary);
+  accent-color: var(--accent-emerald);
+}
+
+@media (hover: hover) {
+  .studio-control:hover:not(:disabled),
+  .studio-select:hover:not(:disabled) {
+    border-color: var(--accent-emerald);
+  }
+}
+
+.record-btn-idle {
+  border-color: var(--accent-emerald);
+  background-color: var(--accent-emerald-bg);
+  color: var(--accent-emerald);
+}
+
+.record-btn-active {
+  border-color: var(--accent-rose);
+  background-color: var(--accent-rose-bg);
+  color: var(--accent-rose);
+}
+
+.rec-pill {
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-elevated);
+  color: var(--text-secondary);
+}
+
+.rec-pill[data-recording="true"] {
+  border-color: var(--accent-rose);
+  background-color: var(--accent-rose-bg);
+  color: var(--accent-rose);
+}
+
+.clip-indicator {
+  border: 1px solid var(--border-control);
+  background-color: var(--bg-panel);
+  color: var(--text-secondary);
+}
+
+.clip-indicator[data-clipped="true"] {
+  border-color: var(--accent-rose);
+  background-color: var(--accent-rose-bg);
+  color: var(--accent-rose);
+}
+
+.drop-zone {
+  border-color: var(--border-control);
+  background-color: var(--bg-panel);
+}
+
+.drop-zone[data-dragging="true"] {
+  border-color: var(--accent-emerald);
+  background-color: var(--accent-emerald-bg);
+}
+
+.filename-keep-ext {
+  display: flex;
+  min-inline-size: 0;
+  white-space: nowrap;
+}
+
+.filename-keep-ext > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Native indeterminate <progress> styling per modern-web-guidance */
+.studio-progress {
+  appearance: none;
+  border: 0 solid;
+  block-size: 6px;
+  border-radius: 1e5px;
+  overflow: clip;
+  container-type: inline-size;
+  background-color: var(--bg-console);
+  --progress-bar-indeterminate-size: 32%;
+  --progress-bar-indeterminate-duration: 1.4s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .studio-progress {
+    --progress-bar-indeterminate-duration: 8s;
+  }
+}
+
+.studio-progress::-webkit-progress-bar {
+  background: transparent;
+}
+
+.studio-progress::-webkit-progress-value {
+  background-color: var(--accent-emerald);
+  border-radius: 1e5px;
+}
+
+.studio-progress:indeterminate::-webkit-progress-value {
+  animation: studio-progress-indeterminate
+    var(--progress-bar-indeterminate-duration) infinite linear;
+}
+
+.studio-progress::-moz-progress-bar {
+  background-color: var(--accent-emerald);
+  border-radius: 1e5px;
+}
+
+.studio-progress:indeterminate::-moz-progress-bar {
+  animation: studio-progress-indeterminate
+    var(--progress-bar-indeterminate-duration) infinite linear;
+}
+
+@keyframes studio-progress-indeterminate {
+  from,
+  to {
+    inline-size: var(--progress-bar-indeterminate-size);
+    margin-right: auto;
+  }
+  from {
+    translate: -100%;
+  }
+  to {
+    translate: 100cqi;
+  }
+}
+
+/* Determinate <progress> for live DSP stage completion */
+.studio-progress-determinate {
+  appearance: none;
+  border: 0 solid;
+  block-size: 8px;
+  border-radius: 1e5px;
+  overflow: clip;
+  background-color: var(--bg-elevated);
+}
+
+.studio-progress-determinate::-webkit-progress-bar {
+  background: transparent;
+}
+
+.studio-progress-determinate::-webkit-progress-value {
+  background-color: var(--accent-emerald);
+  border-radius: 1e5px;
+  transition: inline-size 0.18s ease-out;
+}
+
+.studio-progress-determinate::-moz-progress-bar {
+  background-color: var(--accent-emerald);
+  border-radius: 1e5px;
+}
+
+/* Native <input type="range"> per modern-web-guidance slider guide */
+.studio-slider {
+  --slider-track-size: 0.375rem;
+  --slider-thumb-size: 1rem;
+  --slider-track-radius: 999px;
+  --slider-thumb-radius: 50%;
+  --slider-track-color: #2b3646;
+  --slider-fill-color: var(--accent-emerald);
+  --slider-thumb-color: #f1f5f9;
+  --slider-direction: to right;
+
+  --slider-progress: calc(
+    (var(--control-value, 0) - var(--attr-min, 0)) /
+      (var(--attr-max, 100) - var(--attr-min, 0)) * 100%
+  );
+
+  appearance: none;
+  inline-size: 100%;
+  block-size: 1.75rem;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.studio-slider:focus-visible {
+  outline: 2px solid var(--accent-emerald);
+  outline-offset: 3px;
+}
+
+.studio-slider::-webkit-slider-runnable-track {
+  block-size: var(--slider-track-size);
+  border: 0;
+  border-radius: var(--slider-track-radius);
+  background: linear-gradient(
+    var(--slider-direction),
+    var(--slider-fill-color) var(--slider-progress),
+    var(--slider-track-color) var(--slider-progress)
+  );
+}
+
+.studio-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  inline-size: var(--slider-thumb-size);
+  block-size: var(--slider-thumb-size);
+  margin-block-start: calc(
+    (var(--slider-track-size) - var(--slider-thumb-size)) / 2
+  );
+  border: 1px solid var(--accent-emerald);
+  border-radius: var(--slider-thumb-radius);
+  background: var(--slider-thumb-color);
+}
+
+.studio-slider::-moz-range-track {
+  block-size: var(--slider-track-size);
+  border: 0;
+  border-radius: var(--slider-track-radius);
+  background: var(--slider-track-color);
+}
+
+.studio-slider::-moz-range-progress {
+  block-size: var(--slider-track-size);
+  border-radius: var(--slider-track-radius);
+  background: var(--slider-fill-color);
+}
+
+.studio-slider::-moz-range-thumb {
+  inline-size: var(--slider-thumb-size);
+  block-size: var(--slider-thumb-size);
+  border: 1px solid var(--accent-emerald);
+  border-radius: var(--slider-thumb-radius);
+  background: var(--slider-thumb-color);
+}
+
+.studio-switch {
+  accent-color: var(--accent-emerald);
+  margin: 0;
+  cursor: pointer;
+}
+
+.studio-switch:focus-visible {
+  outline: 3px solid var(--accent-emerald);
+  outline-offset: 3px;
+}
+
+.choice-card {
+  border: 2px solid var(--border-subtle);
+  background-color: var(--bg-elevated);
+  cursor: pointer;
+}
+
+.choice-card:has(> .choice-card-header > .choice-radio:checked),
+.choice-card:has(.choice-radio:checked) {
+  border-color: var(--accent-emerald);
+  background-color: var(--accent-emerald-bg);
+}
+
+.choice-card:has(.choice-radio:focus-visible) {
+  outline: 2px solid var(--accent-emerald);
+  outline-offset: 2px;
+}
+
+.choice-radio {
+  accent-color: var(--accent-emerald);
+  margin: 0;
+}
+
+.status-badge {
+  border: 1px solid var(--border-control);
+}
+
+.status-badge[data-phase="ready"] {
+  background-color: var(--accent-emerald-bg);
+  border-color: var(--accent-emerald);
+  color: var(--accent-emerald);
+}
+
+.status-badge[data-phase="starting"] {
+  background-color: var(--accent-amber-bg);
+  border-color: var(--accent-amber);
+  color: var(--accent-amber);
+}
+
+.status-badge[data-phase="error"],
+.status-badge[data-phase="stopped"] {
+  background-color: var(--accent-rose-bg);
+  border-color: var(--accent-rose);
+  color: var(--accent-rose);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .motion-safe-pulse {
+    animation: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .studio-control,
+  .studio-select,
+  .clip-indicator {
+    background-color: ButtonFace;
+    color: ButtonText;
+    border-color: ButtonText;
+  }
+
+  .status-badge,
+  .rec-pill,
+  .drop-zone {
+    background-color: Canvas;
+    color: CanvasText;
+    border-color: CanvasText;
+  }
+}

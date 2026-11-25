@@ -1,0 +1,22 @@
+# Dependencies & environments
+node_modules/
+audio-engine/.venv/
+**/__pycache__/
+*.py[cod]
+
+# Build artifacts
+dist/
+dist-ssr/
+src-tauri/target/
+*.local
+
+# Session / temporary audio files
+*.wav
+*.flac
+*.mp3
+*.ogg
+*.opus
+
+# OS / Editor
+.DS_Store
+*.swp
