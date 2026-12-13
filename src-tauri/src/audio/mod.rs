@@ -1,6 +1,10 @@
 pub mod capture;
 pub mod devices;
+pub mod dsp_rt;
+pub mod edl;
 pub mod import;
+pub mod peaks;
+pub mod playback;
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -8,7 +12,28 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const TARGET_SAMPLE_RATE: u32 = 48_000;
 pub const TARGET_BITS_PER_SAMPLE: u16 = 32;
-pub const SESSION_DIR_PATH: &str = "/tmp/voicestudio_session";
+
+pub fn session_dir_path() -> PathBuf {
+    if let Some(override_dir) = std::env::var_os("VOICESTUDIO_SESSION_DIR") {
+        if !override_dir.is_empty() {
+            return PathBuf::from(override_dir);
+        }
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg).join("voicestudio").join("sessions");
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        if !home.is_empty() {
+            return PathBuf::from(home)
+                .join(".cache")
+                .join("voicestudio")
+                .join("sessions");
+        }
+    }
+    std::env::temp_dir().join("voicestudio_session")
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioClipInfo {
@@ -28,7 +53,7 @@ pub struct AudioClipInfo {
 }
 
 pub fn ensure_session_dir() -> Result<PathBuf, String> {
-    let dir = PathBuf::from(SESSION_DIR_PATH);
+    let dir = session_dir_path();
     std::fs::create_dir_all(&dir).map_err(|e| {
         format!(
             "No se pudo crear el directorio de sesión '{}': {e}",

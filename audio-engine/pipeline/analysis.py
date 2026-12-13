@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import math
 from pathlib import Path
 
@@ -10,6 +11,8 @@ from pydantic import BaseModel
 import pyloudnorm as pyln
 from scipy import signal
 import soundfile as sf
+
+from pipeline.vad import measure_active_speech_lufs
 
 LUFS_SILENCE_FLOOR = -70.0
 TRUE_PEAK_SILENCE_FLOOR = -96.0
@@ -22,6 +25,7 @@ class AudioAnalysis(BaseModel):
     channels: int
     duration_seconds: float
     integrated_lufs: float
+    active_speech_lufs: float = LUFS_SILENCE_FLOOR
     short_term_lufs_max: float
     short_term_lufs_mean: float
     lra: float
@@ -164,6 +168,7 @@ def analyze_audio_array(
     )
 
     integrated_lufs = measure_integrated_lufs(audio_2d, sample_rate)
+    active_speech_lufs = measure_active_speech_lufs(audio_2d, sample_rate)
     st_max, st_mean, lra = measure_short_term_and_lra(audio_2d, sample_rate)
     true_peak_dbtp = measure_true_peak_dbtp(audio_2d, sample_rate)
     silence_ratio = detect_silence_ratio(audio_2d, sample_rate)
@@ -174,6 +179,7 @@ def analyze_audio_array(
         channels=int(channels),
         duration_seconds=duration,
         integrated_lufs=integrated_lufs,
+        active_speech_lufs=active_speech_lufs,
         short_term_lufs_max=st_max,
         short_term_lufs_mean=st_mean,
         lra=lra,
@@ -182,6 +188,129 @@ def analyze_audio_array(
         silence_ratio=silence_ratio,
         peak_linear=peak_linear,
         waveform_peaks=waveform_peaks,
+    )
+
+
+class SpectrogramData(BaseModel):
+    """Compact log-frequency (20 Hz - 20 kHz) quantized spectrogram image buffer."""
+
+    width: int
+    height: int
+    min_freq_hz: float
+    max_freq_hz: float
+    min_db: float
+    max_db: float
+    start_seconds: float
+    end_seconds: float
+    duration_seconds: float
+    freq_ticks_hz: list[float]
+    bins_b64: str
+
+
+def compute_log_spectrogram(
+    path: str | Path,
+    start_seconds: float | None = None,
+    end_seconds: float | None = None,
+    width: int = 360,
+    height: int = 128,
+) -> SpectrogramData:
+    """Compute a fast log-frequency spectrogram (20 Hz..20 kHz) over O(width) windows without sending raw PCM."""
+    w = max(120, min(720, int(width)))
+    h = max(64, min(256, int(height)))
+    min_freq = 20.0
+    max_freq = 20_000.0
+    min_db = -90.0
+    max_db = 0.0
+
+    with sf.SoundFile(str(path), "r") as sf_obj:
+        sr_int = max(1, int(sf_obj.samplerate))
+        total_frames = int(sf_obj.frames)
+        total_dur = total_frames / sr_int
+
+        s_sec = max(0.0, float(start_seconds)) if start_seconds is not None else 0.0
+        e_sec = min(total_dur, float(end_seconds)) if end_seconds is not None else total_dur
+        if e_sec <= s_sec + 0.02:
+            s_sec = 0.0
+            e_sec = total_dur
+
+        s_idx = min(total_frames, int(round(s_sec * sr_int)))
+        e_idx = min(total_frames, max(s_idx + 1, int(round(e_sec * sr_int))))
+        read_len = max(0, e_idx - s_idx)
+
+        if total_frames > 0 and read_len > 0:
+            sf_obj.seek(s_idx)
+            chunk_2d = sf_obj.read(read_len, dtype="float32", always_2d=True)
+            mono = np.mean(chunk_2d, axis=1).astype(np.float32)
+        else:
+            mono = np.zeros(0, dtype=np.float32)
+
+    nfft = 4096
+    max_nyq_freq = min(max_freq, 0.49 * sr_int)
+
+    if mono.size == 0:
+        grid = np.zeros((h, w), dtype=np.uint8)
+    else:
+        win = np.hanning(nfft).astype(np.float32)
+        win_norm = float(np.sum(win)) * 0.5
+        if mono.shape[0] < nfft:
+            mono = np.pad(mono, (0, nfft - mono.shape[0]))
+
+        max_start = max(0, mono.shape[0] - nfft)
+        starts = np.linspace(0, max_start, w, dtype=np.int64)
+        idx_mat = starts[:, np.newaxis] + np.arange(nfft, dtype=np.int64)[np.newaxis, :]
+        frames = mono[idx_mat] * win[np.newaxis, :]
+        spec_mag = np.abs(np.fft.rfft(frames, axis=1)) / max(win_norm, 1e-9)
+
+        fft_freqs = np.fft.rfftfreq(nfft, d=1.0 / sr_int)
+        target_freqs = np.geomspace(min_freq, max_nyq_freq, h)
+        edges = np.sqrt(target_freqs[:-1] * target_freqs[1:])
+        band_lo = np.concatenate([[min_freq * (target_freqs[0] / edges[0])], edges])
+        band_hi = np.concatenate([edges, [max_nyq_freq * (edges[-1] / target_freqs[-1])]])
+
+        log_fft = np.log10(np.maximum(fft_freqs[1:], 1.0))
+        log_tgt = np.log10(target_freqs)
+        mag_no_dc = spec_mag[:, 1:]
+
+        idx_hi = np.clip(np.searchsorted(log_fft, log_tgt, side="right"), 1, len(log_fft) - 1)
+        idx_lo = idx_hi - 1
+        denom = np.maximum(log_fft[idx_hi] - log_fft[idx_lo], 1e-12)
+        alpha = np.clip((log_tgt - log_fft[idx_lo]) / denom, 0.0, 1.0).astype(np.float32)[:, np.newaxis]
+        interp_cols = ((1.0 - alpha) * mag_no_dc[:, idx_lo].T + alpha * mag_no_dc[:, idx_hi].T).astype(
+            np.float32
+        )
+
+        k0_rows = np.maximum(1, np.searchsorted(fft_freqs, band_lo, side="left"))
+        k1_rows = np.minimum(
+            spec_mag.shape[1],
+            np.maximum(k0_rows, np.searchsorted(fft_freqs, band_hi, side="right")),
+        )
+        for r in range(h):
+            k0 = int(k0_rows[r])
+            k1 = int(k1_rows[r])
+            if k1 > k0:
+                band_max = np.max(spec_mag[:, k0:k1], axis=1)
+                interp_cols[r] = np.maximum(interp_cols[r], band_max)
+
+        db = 20.0 * np.log10(np.maximum(interp_cols, 1e-9))
+        norm = np.clip((db - min_db) / (max_db - min_db), 0.0, 1.0)
+        grid = np.round(norm * 255.0).astype(np.uint8)
+
+    ticks = [50.0, 100.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0]
+    ticks = [t for t in ticks if min_freq <= t <= max_nyq_freq]
+    b64 = base64.b64encode(grid.tobytes()).decode("ascii")
+
+    return SpectrogramData(
+        width=w,
+        height=h,
+        min_freq_hz=min_freq,
+        max_freq_hz=round(max_nyq_freq, 1),
+        min_db=min_db,
+        max_db=max_db,
+        start_seconds=round(s_sec, 4),
+        end_seconds=round(e_sec, 4),
+        duration_seconds=round(total_dur, 4),
+        freq_ticks_hz=ticks,
+        bins_b64=b64,
     )
 
 

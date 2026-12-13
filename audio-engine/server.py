@@ -16,9 +16,21 @@ from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 import uvicorn
 
-from pipeline.analysis import AudioAnalysis, analyze_wav_file
+from pipeline.analysis import (
+    AudioAnalysis,
+    SpectrogramData,
+    analyze_wav_file,
+    compute_log_spectrogram,
+)
 from pipeline.dsp_chain import DspParams
-from pipeline.engines.base import AiRestoreParams
+from pipeline.engines.base import AiRestoreParams, JobCancelledError
+from pipeline.exporter import (
+    ExportRequest,
+    ExportResponse,
+    SessionCleanupResponse,
+    cleanup_session_directory,
+    export_audio_file,
+)
 from pipeline.hardware import HardwareInfo, configure_torch_runtime, detect_hardware
 from pipeline.models_registry import (
     AiModelInfo,
@@ -26,9 +38,18 @@ from pipeline.models_registry import (
     ensure_model_downloaded,
     list_ai_models,
 )
-from pipeline.orchestrator import ProcessResponse, run_dsp_pipeline
+from pipeline.orchestrator import ProcessResponse, cancel_job, run_dsp_pipeline
 
-SESSION_DIR = Path("/tmp/voicestudio_session")
+def resolve_session_dir() -> Path:
+    override = os.environ.get("VOICESTUDIO_SESSION_DIR")
+    if override:
+        return Path(override)
+    xdg_cache = os.environ.get("XDG_CACHE_HOME")
+    base = Path(xdg_cache) if xdg_cache else (Path.home() / ".cache")
+    return base / "voicestudio" / "sessions"
+
+
+SESSION_DIR = resolve_session_dir()
 PRESETS_PATH = Path(__file__).resolve().parent / "presets" / "dsp_presets.json"
 START_TIME = time.monotonic()
 
@@ -119,17 +140,31 @@ class AnalyzeRequest(BaseModel):
     num_points: int = Field(default=2400, ge=2000, le=4000)
 
 
+class SpectrogramRequest(BaseModel):
+    input_path: str
+    start_seconds: float | None = Field(default=None, ge=0.0)
+    end_seconds: float | None = Field(default=None, ge=0.0)
+    width: int = Field(default=360, ge=120, le=720)
+    height: int = Field(default=128, ge=64, le=256)
+
+
 class ProcessRequest(BaseModel):
     input_path: str
     output_path: str | None = None
     job_id: str | None = None
     params: DspParams = Field(default_factory=DspParams)
     ai: AiRestoreParams = Field(default_factory=AiRestoreParams)
+    start_seconds: float | None = Field(default=None, ge=0.0)
+    end_seconds: float | None = Field(default=None, ge=0.0)
 
 
 class DownloadModelRequest(BaseModel):
     model_id: ModelKey
     job_id: str | None = None
+
+
+class SessionCleanupRequest(BaseModel):
+    keep_paths: list[str] = Field(default_factory=list)
 
 
 @app.get("/health")
@@ -197,9 +232,44 @@ async def analyze_endpoint(req: AnalyzeRequest) -> AudioAnalysis:
         raise HTTPException(status_code=500, detail=f"Error analizando audio: {exc}") from exc
 
 
+@app.post("/spectrogram", response_model=SpectrogramData)
+async def spectrogram_endpoint(req: SpectrogramRequest) -> SpectrogramData:
+    """Compute quantized log-frequency (20 Hz - 20 kHz) spectrogram tiles off the event loop."""
+    path = Path(req.input_path)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail=f"Archivo no encontrado: {path}")
+    try:
+        return await asyncio.to_thread(
+            compute_log_spectrogram,
+            path,
+            req.start_seconds,
+            req.end_seconds,
+            req.width,
+            req.height,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Error calculando espectrograma: {exc}") from exc
+
+
+@app.post("/cancel/{job_id}")
+async def cancel_endpoint(job_id: str) -> dict[str, object]:
+    """Signal cooperative cancellation for an active DSP/AI job."""
+    found = cancel_job(job_id)
+    await progress_hub.broadcast(
+        {
+            "type": "progress",
+            "job_id": job_id,
+            "percent": 0,
+            "stage": "cancelled",
+            "label": "Cancelando procesamiento…",
+        }
+    )
+    return {"job_id": job_id, "cancelled": found}
+
+
 @app.post("/process", response_model=ProcessResponse)
 async def process_endpoint(req: ProcessRequest) -> ProcessResponse:
-    """Run optional AI restoration + DSP broadcast chain + EBU R128 normalization off event loop."""
+    """Run optional slice extraction + AI restoration + DSP broadcast chain + EBU R128 normalization off event loop."""
     path = Path(req.input_path)
     if not path.is_file():
         raise HTTPException(status_code=404, detail=f"Archivo no encontrado: {path}")
@@ -217,12 +287,36 @@ async def process_endpoint(req: ProcessRequest) -> ProcessResponse:
             job_id,
             report_progress,
             req.ai,
+            req.start_seconds,
+            req.end_seconds,
         )
+    except JobCancelledError as exc:
+        report_progress(0, "cancelled", "Procesamiento cancelado por el usuario")
+        raise HTTPException(status_code=499, detail=str(exc)) from exc
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
         report_progress(0, "error", f"Error procesando audio: {exc}")
         raise HTTPException(status_code=500, detail=f"Error procesando audio: {exc}") from exc
+
+
+@app.post("/export", response_model=ExportResponse)
+async def export_endpoint(req: ExportRequest) -> ExportResponse:
+    """Transcode/export session audio with metadata and lossy headroom safety."""
+    try:
+        return await asyncio.to_thread(export_audio_file, req)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Error exportando audio: {exc}") from exc
+
+
+@app.post("/session/cleanup", response_model=SessionCleanupResponse)
+async def cleanup_session_endpoint(req: SessionCleanupRequest) -> SessionCleanupResponse:
+    """Clean temporary WAVs inside SESSION_DIR not referenced by keep_paths."""
+    return await asyncio.to_thread(
+        cleanup_session_directory, SESSION_DIR, set(req.keep_paths)
+    )
 
 
 @app.websocket("/ws/progress")

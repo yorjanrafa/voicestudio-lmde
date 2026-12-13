@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+import threading
 import time
 import uuid
 
@@ -17,14 +19,56 @@ from pipeline.analysis import (
     analyze_audio_array,
     measure_integrated_lufs,
 )
-from pipeline.dsp_chain import DspParams, ProgressCallback, apply_dsp_chain
-from pipeline.engines.base import AiRestoreParams
+from pipeline.dsp_chain import (
+    DspParams,
+    ProgressCallback,
+    _apply_soft_declip,
+    _sosfilt_zero_phase,
+    apply_dsp_chain,
+)
+from pipeline.engines.base import AiRestoreParams, AudioEnhancer, JobCancelledError
 from pipeline.engines.deepfilter import DeepFilterNet3Enhancer
+from pipeline.engines.fastenhancer import FastEnhancerEnhancer, apply_wpe_dereverb
+from pipeline.engines.lavasr import LavaSrBweEnhancer
+from pipeline.engines.mossformer2 import MossFormer2Enhancer
 from pipeline.engines.resemble import ResembleEnhanceEnhancer
 from pipeline.models_registry import ensure_model_downloaded
 
-SESSION_DIR = Path("/tmp/voicestudio_session")
+def resolve_session_dir() -> Path:
+    override = os.environ.get("VOICESTUDIO_SESSION_DIR")
+    if override:
+        return Path(override)
+    xdg_cache = os.environ.get("XDG_CACHE_HOME")
+    base = Path(xdg_cache) if xdg_cache else (Path.home() / ".cache")
+    return base / "voicestudio" / "sessions"
+
+
+SESSION_DIR = resolve_session_dir()
 TARGET_SAMPLE_RATE = 48_000
+
+_JOBS_LOCK = threading.Lock()
+_ACTIVE_CANCEL_EVENTS: dict[str, threading.Event] = {}
+
+
+def register_job_cancel(job_id: str) -> threading.Event:
+    ev = threading.Event()
+    with _JOBS_LOCK:
+        _ACTIVE_CANCEL_EVENTS[job_id] = ev
+    return ev
+
+
+def cancel_job(job_id: str) -> bool:
+    with _JOBS_LOCK:
+        ev = _ACTIVE_CANCEL_EVENTS.get(job_id)
+        if ev is not None:
+            ev.set()
+            return True
+    return False
+
+
+def unregister_job_cancel(job_id: str) -> None:
+    with _JOBS_LOCK:
+        _ACTIVE_CANCEL_EVENTS.pop(job_id, None)
 
 
 class ProcessResponse(BaseModel):
@@ -39,14 +83,14 @@ class ProcessResponse(BaseModel):
 
 
 def _pre_condition_for_ai(audio_2d: np.ndarray, sample_rate: int) -> np.ndarray:
-    """Clean <75 Hz sub-bass rumble, tame >0.92 clipping peaks, and bring quiet audio into -20 LUFS AI sweet spot."""
+    """Clean <75 Hz sub-bass rumble (zero-phase), declip/tame >0.92 clipping peaks, and bring quiet audio into -20 LUFS AI sweet spot."""
     if audio_2d.size == 0:
         return audio_2d
 
     sos = signal.butter(4, 75.0, btype="highpass", fs=sample_rate, output="sos")
-    work = signal.sosfilt(sos, audio_2d, axis=0).astype(np.float32)
+    work = _sosfilt_zero_phase(sos, _apply_soft_declip(audio_2d))
 
-    # Softly tame raw peaks > 0.88 so clipped recordings do not skew AI peak normalizers
+    # Softly tame remaining raw peaks > 0.92 so clipped recordings do not skew AI peak normalizers
     abs_w = np.abs(work)
     if float(np.max(abs_w)) > 0.92:
         knee = 0.85
@@ -105,6 +149,20 @@ def _apply_post_ai_expander(audio_2d: np.ndarray, sample_rate: int) -> np.ndarra
     return np.ascontiguousarray(out_t.T, dtype=np.float32)
 
 
+def _build_enhancer(model_id: str) -> AudioEnhancer:
+    engines: dict[str, type[AudioEnhancer]] = {
+        "deepfilter3": DeepFilterNet3Enhancer,
+        "fastenhancer_48k": FastEnhancerEnhancer,
+        "mossformer2_48k": MossFormer2Enhancer,
+        "lavasr_bwe": LavaSrBweEnhancer,
+        "resemble_enhance": ResembleEnhanceEnhancer,
+    }
+    cls = engines.get(model_id)
+    if cls is None:
+        raise ValueError(f"Modelo IA no soportado: {model_id}")
+    return cls()
+
+
 def run_dsp_pipeline(
     input_path: str | Path,
     params: DspParams,
@@ -112,105 +170,163 @@ def run_dsp_pipeline(
     job_id: str | None = None,
     progress_cb: ProgressCallback | None = None,
     ai_params: AiRestoreParams | None = None,
+    start_seconds: float | None = None,
+    end_seconds: float | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> ProcessResponse:
-    """Execute optional AI pre-conditioning & restoration -> DSP broadcast chain -> EBU R128 -> float32 WAV export."""
+    """Execute optional slice extraction + AI restoration + DSP broadcast chain -> EBU R128 -> float32 WAV export."""
     started = time.perf_counter()
     jid = job_id or uuid.uuid4().hex[:12]
     ai = ai_params or AiRestoreParams()
+    ev = cancel_event or register_job_cancel(jid)
 
-    src = Path(input_path)
-    if not src.is_file():
-        raise FileNotFoundError(f"Archivo de entrada no encontrado: {src}")
+    def _check_cancelled() -> None:
+        if ev.is_set():
+            raise JobCancelledError("Procesamiento cancelado por el usuario.")
 
-    SESSION_DIR.mkdir(parents=True, exist_ok=True)
-    if output_path is None:
+    try:
+        _check_cancelled()
+        src = Path(input_path)
+        if not src.is_file():
+            raise FileNotFoundError(f"Archivo de entrada no encontrado: {src}")
+
+        if progress_cb:
+            progress_cb(4, "loading", "Cargando audio WAV 32-bit float")
+
+        audio_2d, sample_rate = sf.read(str(src), dtype="float32", always_2d=True)
+        sr = int(sample_rate)
+        total_frames = audio_2d.shape[0]
         stamp = int(time.time() * 1000)
         stem = src.stem[:40]
-        prefix = f"ai_{ai.model}" if ai.model != "none" else "proc"
-        dst = SESSION_DIR / f"{prefix}_{stamp}_{stem}.wav"
-    else:
-        dst = Path(output_path)
-        dst.parent.mkdir(parents=True, exist_ok=True)
+        SESSION_DIR.mkdir(parents=True, exist_ok=True)
 
-    if progress_cb:
-        progress_cb(4, "loading", "Cargando audio WAV 32-bit float")
+        _check_cancelled()
 
-    audio_2d, sample_rate = sf.read(str(src), dtype="float32", always_2d=True)
-    sr = int(sample_rate)
+        # Optional fragment mode: extract & persist sample-aligned raw slice so A/B compares identically
+        effective_src = src
+        if start_seconds is not None and end_seconds is not None and sr > 0 and total_frames > 0:
+            s0 = max(0, min(total_frames, int(round(start_seconds * sr))))
+            s1 = max(s0, min(total_frames, int(round(end_seconds * sr))))
+            if s1 - s0 >= max(int(0.1 * sr), 1) and (s0 > 0 or s1 < total_frames):
+                audio_2d = np.ascontiguousarray(audio_2d[s0:s1], dtype=np.float32)
+                slice_path = SESSION_DIR / f"raw_slice_{stamp}_{stem}.wav"
+                sf.write(str(slice_path), audio_2d, sr, subtype="FLOAT")
+                effective_src = slice_path
 
-    if progress_cb:
-        progress_cb(12, "analyzing_input", "Analizando LUFS, True Peak y forma de onda")
-    before = analyze_audio_array(audio_2d, sr)
-
-    working = audio_2d
-    dsp_for_chain = params
-
-    if ai.model in ("deepfilter3", "resemble_enhance"):
-        if ai.pre_condition_ai:
-            if progress_cb:
-                progress_cb(16, "ai_precondition", "Pre-acondicionando señal (HPF 75 Hz y picos) para IA")
-            working = _pre_condition_for_ai(working, sr)
-
-        ensure_model_downloaded(ai.model, progress_cb=progress_cb)
-        engine = (
-            DeepFilterNet3Enhancer()
-            if ai.model == "deepfilter3"
-            else ResembleEnhanceEnhancer()
-        )
-        working = engine.enhance_audio(working, sr, ai, progress_cb=progress_cb)
-
-        if ai.post_ai_expander:
-            if progress_cb:
-                progress_cb(71, "post_ai_expander", "Pulido suave de pausas post-IA")
-            working = _apply_post_ai_expander(working, sr)
-
-        # Avoid stacking Phase-2 classical STFT Wiener / NoiseGate on top of neural restoration
-        dsp_for_chain = params.model_copy(
-            update={
-                "denoise_enabled": False,
-                "gate_enabled": False if ai.post_ai_expander else params.gate_enabled,
-            }
-        )
-
-    def _scaled_dsp_cb(pct: int, stage: str, label: str) -> None:
-        if not progress_cb:
-            return
-        if ai.model != "none":
-            mapped = min(93, max(72, 72 + int((pct / 100.0) * 21)))
-            progress_cb(mapped, stage, label)
+        if output_path is None:
+            prefix = f"ai_{ai.model}" if ai.model != "none" else "proc"
+            dst = SESSION_DIR / f"{prefix}_{stamp}_{stem}.wav"
         else:
-            progress_cb(pct, stage, label)
+            dst = Path(output_path)
+            dst.parent.mkdir(parents=True, exist_ok=True)
 
-    processed = apply_dsp_chain(
-        audio_2d=working,
-        sample_rate=sr,
-        params=dsp_for_chain,
-        progress_cb=_scaled_dsp_cb,
-    )
+        if progress_cb:
+            progress_cb(12, "analyzing_input", "Analizando LUFS, True Peak y forma de onda")
+        before = analyze_audio_array(audio_2d, sr)
+        _check_cancelled()
 
-    if progress_cb:
-        progress_cb(94, "analyzing_output", "Verificando métricas de salida EBU R128")
-    after = analyze_audio_array(processed, sr)
+        working = audio_2d
+        dsp_for_chain = params
+        has_neural_stage = ai.model != "none" or ai.wpe_dereverb
 
-    if progress_cb:
-        progress_cb(97, "saving", "Guardando WAV 32-bit float (pcm_f32le)")
-    sf.write(str(dst), processed, sr, subtype="FLOAT")
+        if has_neural_stage:
+            if ai.pre_condition_ai:
+                if progress_cb:
+                    progress_cb(16, "ai_precondition", "Pre-acondicionando señal (de-clipping + HPF 75 Hz cero-fase) para IA")
+                working = _pre_condition_for_ai(working, sr)
 
-    elapsed_ms = int((time.perf_counter() - started) * 1000)
-    if progress_cb:
-        progress_cb(
-            100,
-            "completed",
-            f"Completado ({after.integrated_lufs:.1f} LUFS · {after.true_peak_dbtp:.1f} dBTP)",
+            _check_cancelled()
+            if ai.wpe_dereverb:
+                if progress_cb:
+                    progress_cb(19, "wpe_dereverb", "Dereverb NARA-WPE (eliminando eco de sala)")
+                working = apply_wpe_dereverb(working, sr, cancel_event=ev)
+                _check_cancelled()
+
+            if ai.model != "none":
+                ensure_model_downloaded(ai.model, progress_cb=progress_cb)
+                _check_cancelled()
+                engine = _build_enhancer(ai.model)
+                working = engine.enhance_audio(
+                    working, sr, ai, progress_cb=progress_cb, cancel_event=ev
+                )
+                _check_cancelled()
+
+                if ai.bwe_post_enhance and ai.model not in ("lavasr_bwe", "resemble_enhance"):
+                    if progress_cb:
+                        progress_cb(68, "ai_bwe", "LavaSR v2: reconstruyendo claridad y agudos (48 kHz)…")
+                    ensure_model_downloaded("lavasr_bwe", progress_cb=progress_cb)
+                    _check_cancelled()
+                    bwe_engine = LavaSrBweEnhancer()
+                    bwe_params = ai.model_copy(
+                        update={"model": "lavasr_bwe", "intensity": 0.90, "dry_wet": 0.90}
+                    )
+                    working = bwe_engine.enhance_audio(
+                        working, sr, bwe_params, progress_cb=None, cancel_event=ev
+                    )
+                    _check_cancelled()
+
+            # Never disable post-compression Soft Expander silently!
+            # Avoid stacking Phase-2 STFT Wiener denoiser on top of dedicated neural denoisers,
+            # while allowing denoiser if only WPE or pure BWE ran.
+            updates: dict[str, object] = {}
+            if ai.model in ("deepfilter3", "fastenhancer_48k", "mossformer2_48k", "resemble_enhance"):
+                updates["denoise_enabled"] = False
+            if ai.post_ai_expander and not params.gate_enabled:
+                updates.update(
+                    {
+                        "gate_enabled": True,
+                        "gate_auto_threshold": True,
+                        "gate_ratio": 1.6,
+                        "gate_range_db": 9.0,
+                    }
+                )
+            if updates:
+                dsp_for_chain = params.model_copy(update=updates)
+
+        def _scaled_dsp_cb(pct: int, stage: str, label: str) -> None:
+            if not progress_cb:
+                return
+            if has_neural_stage:
+                mapped = min(93, max(72, 72 + int((pct / 100.0) * 21)))
+                progress_cb(mapped, stage, label)
+            else:
+                progress_cb(pct, stage, label)
+
+        processed = apply_dsp_chain(
+            audio_2d=working,
+            sample_rate=sr,
+            params=dsp_for_chain,
+            progress_cb=_scaled_dsp_cb,
+            cancel_event=ev,
         )
+        _check_cancelled()
 
-    return ProcessResponse(
-        job_id=jid,
-        input_path=str(src),
-        output_path=str(dst),
-        before=before,
-        after=after,
-        processing_time_ms=elapsed_ms,
-        applied_params=dsp_for_chain,
-        applied_ai=ai,
-    )
+        if progress_cb:
+            progress_cb(94, "analyzing_output", "Verificando métricas de salida EBU R128")
+        after = analyze_audio_array(processed, sr)
+
+        if progress_cb:
+            progress_cb(97, "saving", "Guardando WAV 32-bit float (pcm_f32le)")
+        sf.write(str(dst), processed, sr, subtype="FLOAT")
+
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        if progress_cb:
+            progress_cb(
+                100,
+                "completed",
+                f"Completado ({after.integrated_lufs:.1f} LUFS · {after.true_peak_dbtp:.1f} dBTP)",
+            )
+
+        return ProcessResponse(
+            job_id=jid,
+            input_path=str(effective_src),
+            output_path=str(dst),
+            before=before,
+            after=after,
+            processing_time_ms=elapsed_ms,
+            applied_params=dsp_for_chain,
+            applied_ai=ai,
+        )
+    finally:
+        if cancel_event is None:
+            unregister_job_cancel(jid)

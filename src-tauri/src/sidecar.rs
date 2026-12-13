@@ -10,7 +10,8 @@ use tauri::{AppHandle, Emitter};
 
 const MAX_STDERR_LINES: usize = 30;
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(150);
-const HEALTH_STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
+const HEALTH_STARTUP_TIMEOUT: Duration = Duration::from_secs(25);
+const BOOTSTRAP_STARTUP_TIMEOUT: Duration = Duration::from_secs(180);
 const SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_millis(2500);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -34,6 +35,12 @@ pub struct HardwareInfoDto {
     pub cpu_threads: u32,
     pub hardware_accel_detected: bool,
     pub note: Option<String>,
+    #[serde(default)]
+    pub onnx_providers: Vec<String>,
+    #[serde(default)]
+    pub openvino_available: bool,
+    #[serde(default)]
+    pub simd_flags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,6 +153,9 @@ impl SidecarManager {
         if !resp.status().is_success() {
             let status = resp.status();
             let err_text = resp.text().await.unwrap_or_default();
+            if status.as_u16() == 499 {
+                return Err("CANCELLED:Procesamiento cancelado por el usuario.".to_string());
+            }
             return Err(format!(
                 "Sidecar {endpoint} devolvió HTTP {status}: {err_text}"
             ));
@@ -154,6 +164,22 @@ impl SidecarManager {
         resp.json::<Resp>()
             .await
             .map_err(|e| format!("Respuesta JSON inválida en {endpoint}: {e}"))
+    }
+
+    pub async fn cancel_job(&self, job_id: &str) -> Result<(), String> {
+        let url = format!("{}/cancel/{job_id}", self.base_url()?);
+        let resp = self
+            .http
+            .post(&url)
+            .send()
+            .await
+            .map_err(|e| format!("No se pudo enviar cancelación de '{job_id}': {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!("Error cancelando job ({status}): {text}"));
+        }
+        Ok(())
     }
 
     pub async fn get_json<Resp: serde::de::DeserializeOwned>(
@@ -171,6 +197,9 @@ impl SidecarManager {
         if !resp.status().is_success() {
             let status = resp.status();
             let err_text = resp.text().await.unwrap_or_default();
+            if status.as_u16() == 499 {
+                return Err("CANCELLED:Procesamiento cancelado por el usuario.".to_string());
+            }
             return Err(format!(
                 "Sidecar {endpoint} devolvió HTTP {status}: {err_text}"
             ));
@@ -189,11 +218,10 @@ impl SidecarManager {
     pub fn start(&self, app_handle: AppHandle) -> Result<(), String> {
         self.shutdown();
 
-        let uv_bin = resolve_uv_binary()?;
         let engine_dir = resolve_audio_engine_dir(&app_handle)?;
         let port = find_free_port()?;
         let health_url = format!("http://127.0.0.1:{port}/health");
-        let (running, recent_stderr) = spawn_sidecar_process(&uv_bin, &engine_dir, port)?;
+        let (running, recent_stderr, is_bootstrap) = spawn_sidecar_process(&engine_dir, port)?;
         let pid = running.pid;
 
         let (generation, snapshot) = {
@@ -213,7 +241,12 @@ impl SidecarManager {
         };
 
         let _ = app_handle.emit("engine-status", &snapshot);
-        self.spawn_health_watcher(app_handle, generation, port, health_url);
+        let timeout = if is_bootstrap {
+            BOOTSTRAP_STARTUP_TIMEOUT
+        } else {
+            HEALTH_STARTUP_TIMEOUT
+        };
+        self.spawn_health_watcher(app_handle, generation, port, health_url, timeout);
         Ok(())
     }
 
@@ -271,10 +304,11 @@ impl SidecarManager {
         generation: u64,
         _port: u16,
         health_url: String,
+        timeout: Duration,
     ) {
         let manager = self.clone();
         tauri::async_runtime::spawn(async move {
-            let deadline = Instant::now() + HEALTH_STARTUP_TIMEOUT;
+            let deadline = Instant::now() + timeout;
 
             loop {
                 if let Some(exit_error) = manager.check_early_exit(generation) {
@@ -509,12 +543,12 @@ fn find_free_port() -> Result<u16, String> {
     Ok(port)
 }
 
-fn resolve_uv_binary() -> Result<PathBuf, String> {
+fn resolve_uv_binary() -> Option<PathBuf> {
     if let Some(path_env) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_env) {
             let candidate = dir.join("uv");
             if is_executable_file(&candidate) {
-                return Ok(candidate);
+                return Some(candidate);
             }
         }
     }
@@ -524,7 +558,7 @@ fn resolve_uv_binary() -> Result<PathBuf, String> {
         for rel in [".local/bin/uv", ".cargo/bin/uv"] {
             let candidate = home_path.join(rel);
             if is_executable_file(&candidate) {
-                return Ok(candidate);
+                return Some(candidate);
             }
         }
     }
@@ -532,21 +566,43 @@ fn resolve_uv_binary() -> Result<PathBuf, String> {
     for sys_path in ["/usr/local/bin/uv", "/usr/bin/uv"] {
         let candidate = PathBuf::from(sys_path);
         if is_executable_file(&candidate) {
-            return Ok(candidate);
+            return Some(candidate);
         }
     }
 
-    Err("Could not locate 'uv' binary. Run scripts/setup-lmde.sh to install uv.".to_string())
+    None
 }
 
 fn is_executable_file(path: &Path) -> bool {
-    path.is_file()
+    std::fs::metadata(path).map(|m| m.is_file()).unwrap_or(false)
+}
+
+fn xdg_user_venv_dir() -> Option<PathBuf> {
+    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
+        if !data_home.is_empty() {
+            return Some(PathBuf::from(data_home).join("voicestudio").join("venv"));
+        }
+    }
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(|h| PathBuf::from(h).join(".local/share/voicestudio/venv"))
 }
 
 fn resolve_audio_engine_dir(app_handle: &AppHandle) -> Result<PathBuf, String> {
     use tauri::Manager;
 
     let mut candidates: Vec<PathBuf> = Vec::new();
+
+    if !cfg!(debug_assertions) {
+        if let Ok(resource_dir) = app_handle.path().resource_dir() {
+            candidates.push(resource_dir.join("audio-engine"));
+        }
+        if let Ok(exe_path) = std::env::current_exe() {
+            if let Some(exe_dir) = exe_path.parent() {
+                candidates.push(exe_dir.join("audio-engine"));
+            }
+        }
+    }
 
     if let Ok(manifest_parent) = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -575,39 +631,85 @@ fn resolve_audio_engine_dir(app_handle: &AppHandle) -> Result<PathBuf, String> {
         if dir.join("server.py").is_file() && dir.join("pyproject.toml").is_file() {
             return Ok(dir.clone());
         }
+        if is_executable_file(&dir.join("voicestudio-engine")) {
+            return Ok(dir.clone());
+        }
     }
 
     Err(format!(
-        "Could not locate audio-engine directory with server.py. Checked: {:?}",
+        "No se encontró audio-engine con server.py. Rutas comprobadas: {:?}",
         candidates
     ))
 }
 
 fn spawn_sidecar_process(
-    uv_bin: &Path,
     engine_dir: &Path,
     port: u16,
-) -> Result<(RunningChild, Arc<Mutex<VecDeque<String>>>), String> {
-    let mut cmd = Command::new(uv_bin);
-    cmd.arg("run");
-    if engine_dir.join(".venv").is_dir() {
-        cmd.arg("--no-sync");
-    }
-    cmd.args([
-        "--project",
-        engine_dir
-            .to_str()
-            .ok_or_else(|| "audio-engine path contains invalid UTF-8".to_string())?,
-        "python",
-        "server.py",
-        "--host",
-        "127.0.0.1",
-        "--port",
-        &port.to_string(),
-    ]);
+) -> Result<(RunningChild, Arc<Mutex<VecDeque<String>>>, bool), String> {
+    let port_str = port.to_string();
+    let standalone_bin = engine_dir.join("voicestudio-engine");
+    let local_venv_py = engine_dir.join(".venv/bin/python");
+    let xdg_venv_dir = xdg_user_venv_dir();
+    let xdg_venv_py = xdg_venv_dir.as_ref().map(|v| v.join("bin/python"));
+
+    let mut is_bootstrap = false;
+    let (launch_label, mut cmd) = if is_executable_file(&standalone_bin) {
+        let mut c = Command::new(&standalone_bin);
+        c.args(["--host", "127.0.0.1", "--port", &port_str]);
+        (standalone_bin.display().to_string(), c)
+    } else if is_executable_file(&local_venv_py) {
+        let mut c = Command::new(&local_venv_py);
+        c.args(["server.py", "--host", "127.0.0.1", "--port", &port_str]);
+        (local_venv_py.display().to_string(), c)
+    } else if xdg_venv_py.as_ref().is_some_and(|p| is_executable_file(p)) {
+        let py = xdg_venv_py.unwrap();
+        let mut c = Command::new(&py);
+        c.args(["server.py", "--host", "127.0.0.1", "--port", &port_str]);
+        (py.display().to_string(), c)
+    } else if let Some(uv_bin) = resolve_uv_binary() {
+        let mut c = Command::new(&uv_bin);
+        c.arg("run");
+        if engine_dir.join(".venv").is_dir() {
+            c.arg("--no-sync");
+        } else if let Some(ref xdg_venv) = xdg_venv_dir {
+            is_bootstrap = true;
+            let _ = std::fs::create_dir_all(xdg_venv.parent().unwrap_or(xdg_venv));
+            c.env("UV_PROJECT_ENVIRONMENT", xdg_venv);
+        }
+        c.args([
+            "--project",
+            engine_dir
+                .to_str()
+                .ok_or_else(|| "audio-engine path contains invalid UTF-8".to_string())?,
+            "python",
+            "server.py",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port_str,
+        ]);
+        (uv_bin.display().to_string(), c)
+    } else if let Some(ref xdg_venv) = xdg_venv_dir {
+        is_bootstrap = true;
+        let _ = std::fs::create_dir_all(xdg_venv.parent().unwrap_or(xdg_venv));
+        let mut c = Command::new("sh");
+        let venv_str = xdg_venv.to_string_lossy();
+        let eng_str = engine_dir.to_string_lossy();
+        let script = format!(
+            "if [ ! -x '{venv_str}/bin/python' ]; then python3 -m venv '{venv_str}' && '{venv_str}/bin/pip' install -q --upgrade pip && '{venv_str}/bin/pip' install -q -e '{eng_str}'; fi && exec '{venv_str}/bin/python' '{eng_str}/server.py' --host 127.0.0.1 --port {port_str}"
+        );
+        c.args(["-c", &script]);
+        ("python3-bootstrap".to_string(), c)
+    } else {
+        let mut c = Command::new("python3");
+        c.args(["server.py", "--host", "127.0.0.1", "--port", &port_str]);
+        ("python3".to_string(), c)
+    };
+
     cmd.current_dir(engine_dir)
         .env("PYTHONUNBUFFERED", "1")
         .env("UV_NO_PROGRESS", "1")
+        .env("VOICESTUDIO_SESSION_DIR", crate::audio::session_dir_path())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -626,8 +728,7 @@ fn spawn_sidecar_process(
 
     let mut child = cmd.spawn().map_err(|e| {
         format!(
-            "Failed to launch Python sidecar via '{}': {e}",
-            uv_bin.display()
+            "Failed to launch Python sidecar via '{launch_label}': {e}"
         )
     })?;
     let pid = child.id();
@@ -640,7 +741,7 @@ fn spawn_sidecar_process(
         spawn_log_drainer(stderr, "sidecar:stderr", Some(Arc::clone(&recent_stderr)));
     }
 
-    Ok((RunningChild { child, pid }, recent_stderr))
+    Ok((RunningChild { child, pid }, recent_stderr, is_bootstrap))
 }
 
 #[cfg(test)]
@@ -660,7 +761,6 @@ mod tests {
             .build()
             .expect("tokio current_thread runtime");
         rt.block_on(async {
-            let uv_bin = resolve_uv_binary().expect("uv should be installed");
             let engine_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .parent()
                 .expect("src-tauri parent")
@@ -668,8 +768,8 @@ mod tests {
             assert!(engine_dir.join("server.py").is_file());
 
             let port = find_free_port().expect("free port");
-            let (running, _stderr) =
-                spawn_sidecar_process(&uv_bin, &engine_dir, port).expect("spawn sidecar");
+            let (running, _stderr, _) =
+                spawn_sidecar_process(&engine_dir, port).expect("spawn sidecar");
             let uv_pid = running.pid;
             let manager = SidecarManager::new();
             {

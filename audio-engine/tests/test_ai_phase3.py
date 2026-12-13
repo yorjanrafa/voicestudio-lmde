@@ -71,7 +71,16 @@ class Phase3AiTests(unittest.TestCase):
             models_res = client.get("/ai/models")
             self.assertEqual(models_res.status_code, 200)
             ids = {m["id"] for m in models_res.json()}
-            self.assertEqual(ids, {"deepfilter3", "resemble_enhance"})
+            self.assertEqual(
+                ids,
+                {
+                    "deepfilter3",
+                    "fastenhancer_48k",
+                    "mossformer2_48k",
+                    "lavasr_bwe",
+                    "resemble_enhance",
+                },
+            )
 
     def test_overlap_add_chunking_is_seamless_and_shape_preserving(self) -> None:
         sr = 48_000

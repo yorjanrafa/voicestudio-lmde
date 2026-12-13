@@ -194,6 +194,26 @@ class ResembleEnhanceEnhancer(AudioEnhancer):
             else:
                 ch_out = out_44k
 
+            # In full generative mode, prevent hard -100 dB black-hole drops between words
+            # by preserving 1.5% smooth ambient continuity from pre-conditioned audio.
+            if not params.resemble_denoise_only and ch_out.shape[0] > 0:
+                ref = chunk_2d[: min(orig_len, ch_out.shape[0]), ch_idx]
+                floor_rms = float(np.sqrt(np.mean(ref.astype(np.float64) ** 2)))
+                if floor_rms > 1e-6:
+                    # Only blend tiny dry bed where generated output goes deeply silent (< -68 dBFS)
+                    hop_s = max(1, int(0.01 * sample_rate))
+                    n_b = len(ch_out) // hop_s
+                    if n_b >= 2:
+                        usable = n_b * hop_s
+                        blk_rms = np.sqrt(
+                            np.mean(ch_out[:usable].reshape(n_b, hop_s) ** 2, axis=1) + 1e-12
+                        )
+                        silence_weight = np.clip((0.0005 - blk_rms) / 0.0005, 0.0, 1.0)
+                        w_full = np.repeat(silence_weight, hop_s)
+                        if len(w_full) < len(ch_out):
+                            w_full = np.pad(w_full, (0, len(ch_out) - len(w_full)))
+                        ch_out = (ch_out + np.float32(0.015) * ref * w_full.astype(np.float32)).astype(np.float32)
+
             if ch_out.shape[0] > orig_len:
                 ch_out = ch_out[:orig_len]
             elif ch_out.shape[0] < orig_len:

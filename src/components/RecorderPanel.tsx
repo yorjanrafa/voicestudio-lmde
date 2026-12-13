@@ -1,6 +1,6 @@
-import { Mic, RefreshCw, Speaker, Square } from "lucide-react";
+import { Headphones, Mic, RefreshCw, Speaker, Square } from "lucide-react";
 import { useEffect, useState } from "react";
-import { useAudioStore } from "../store/audioStore";
+import { type InputChannelMode, useAudioStore } from "../store/audioStore";
 import { VuMeter, formatDuration } from "./VuMeter";
 
 export function RecorderPanel() {
@@ -8,12 +8,16 @@ export function RecorderPanel() {
     devices,
     selectedInputId,
     selectedOutputId,
+    inputChannelMode,
+    monitorInputEnabled,
     devicesLoading,
     recording,
     isBusyRecording,
     loadDevices,
     setSelectedInputId,
     setSelectedOutputId,
+    setInputChannelMode,
+    setMonitorInputEnabled,
     startRecording,
     stopRecording,
   } = useAudioStore();
@@ -99,13 +103,51 @@ export function RecorderPanel() {
                 <option key={dev.id} value={dev.id}>
                   {dev.name}
                   {dev.is_default ? " ★" : ""}
-                  {dev.is_pipewire ? " [PipeWire]" : ""} ·{" "}
+                  {dev.is_pipewire ? " [PipeWire]" : ""} · {dev.max_channels}ch ·{" "}
                   {dev.preferred_sample_rate / 1000} kHz
                   {dev.supports_f32 ? " f32" : ""}
                 </option>
               ))
             )}
           </select>
+
+          <div className="mt-1 flex flex-wrap items-center gap-2">
+            <label
+              htmlFor="input-channel-mode"
+              className="text-[11px] text-[var(--text-secondary)]"
+            >
+              Canales:
+            </label>
+            <select
+              id="input-channel-mode"
+              value={inputChannelMode}
+              disabled={recording.is_recording}
+              onChange={(e) =>
+                setInputChannelMode(e.target.value as InputChannelMode)
+              }
+              className="studio-select studio-mono rounded px-2 py-1 text-[11px] disabled:opacity-60"
+            >
+              <option value="auto">Auto (nativo)</option>
+              <option value="ch1">Canal 1 (Mono L)</option>
+              <option value="ch2">Canal 2 (Mono R)</option>
+              <option value="stereo">Estéreo (1+2)</option>
+            </select>
+
+            <button
+              type="button"
+              aria-pressed={monitorInputEnabled}
+              onClick={() => void setMonitorInputEnabled(!monitorInputEnabled)}
+              title="Escucha directa del micrófono por audífonos (cuidado con altavoces)"
+              className={`studio-control inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-[11px] font-medium ${
+                monitorInputEnabled
+                  ? "border-[var(--accent-emerald)] text-[var(--accent-emerald)]"
+                  : "text-[var(--text-secondary)]"
+              }`}
+            >
+              <Headphones className="size-3" aria-hidden="true" />
+              <span>Monitor {monitorInputEnabled ? "ON" : "OFF"}</span>
+            </button>
+          </div>
         </div>
 
         <div className="flex flex-col gap-1.5">

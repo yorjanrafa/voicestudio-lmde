@@ -15,6 +15,9 @@ export interface HardwareInfo {
   cpu_threads: number;
   hardware_accel_detected: boolean;
   note: string | null;
+  onnx_providers?: string[];
+  openvino_available?: boolean;
+  simd_flags?: string[];
 }
 
 export interface HealthPayload {

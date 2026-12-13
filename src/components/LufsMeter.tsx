@@ -71,10 +71,15 @@ function MetricCard({
       <dl className="grid grid-cols-2 gap-x-4 gap-y-2.5 text-xs">
         <div>
           <dt className="text-[11px] text-[var(--text-secondary)]">
-            Integrated LUFS
+            Integrated LUFS / Voz Activa
           </dt>
           <dd className="studio-mono mt-0.5 text-sm font-semibold text-[var(--text-primary)]">
             {formatLufs(analysis?.integrated_lufs)}
+            {analysis?.active_speech_lufs !== undefined && (
+              <span className="ml-1.5 text-[11px] font-normal text-[var(--text-secondary)]">
+                (VAD {formatLufs(analysis.active_speech_lufs)})
+              </span>
+            )}
           </dd>
         </div>
 
@@ -116,12 +121,21 @@ export function LufsMeter({
   after,
   targetLufs,
   ceilingDbtp,
+  momentaryLufs,
+  activeChannel,
+  isPlaying,
 }: {
   before: AudioAnalysis | null;
   after: AudioAnalysis | null;
   targetLufs: number;
   ceilingDbtp: number;
+  momentaryLufs?: number;
+  activeChannel?: "A" | "B";
+  isPlaying?: boolean;
 }) {
+  const momVal = momentaryLufs ?? -70;
+  const momPct = Math.max(0, Math.min(100, ((momVal + 60) / 60) * 100));
+
   return (
     <section
       aria-labelledby="lufs-meter-heading"
@@ -145,6 +159,30 @@ export function LufsMeter({
           Objetivo: {targetLufs.toFixed(1)} LUFS · Techo ≤{" "}
           {ceilingDbtp.toFixed(1)} dBTP
         </span>
+      </div>
+
+      {/* Live Momentary LUFS (400 ms) bar driven by A/B playhead */}
+      <div className="flex flex-col gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-console)] px-3 py-2">
+        <div className="studio-mono flex items-center justify-between gap-2 text-[11px]">
+          <span className="text-[var(--text-secondary)]">
+            Momentary LUFS (400 ms · Canal {activeChannel ?? "A"})
+          </span>
+          <span
+            className={
+              isPlaying
+                ? "font-semibold text-[var(--accent-emerald)]"
+                : "text-[var(--text-secondary)]"
+            }
+          >
+            {isPlaying ? formatLufs(momVal) : "—"}
+          </span>
+        </div>
+        <div className="h-2 w-full overflow-hidden rounded-full bg-[var(--bg-elevated)]">
+          <div
+            className="h-full rounded-full bg-[var(--accent-emerald)] transition-[width] duration-75"
+            style={{ width: `${isPlaying ? momPct : 0}%` }}
+          />
+        </div>
       </div>
 
       <div className="grid grid-cols-1 gap-3 md:grid-cols-2">

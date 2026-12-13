@@ -16,6 +16,7 @@ src-tauri/target/
 *.mp3
 *.ogg
 *.opus
+*.peaks
 
 # OS / Editor
 .DS_Store

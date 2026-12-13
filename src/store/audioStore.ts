@@ -31,11 +31,16 @@ export interface AudioLevelEvent {
   dropped_samples: number;
 }
 
+export type InputChannelMode = "auto" | "ch1" | "ch2" | "stereo";
+
 export interface RecordingStatus {
   is_recording: boolean;
   device_name: string | null;
   sample_rate: number | null;
   channels: number | null;
+  hw_channels: number | null;
+  channel_mode: string | null;
+  monitor_enabled: boolean;
   output_path: string | null;
   started_at_ms: number | null;
 }
@@ -60,6 +65,8 @@ interface AudioState {
   devices: AudioDevicesSnapshot | null;
   selectedInputId: string;
   selectedOutputId: string;
+  inputChannelMode: InputChannelMode;
+  monitorInputEnabled: boolean;
   devicesLoading: boolean;
   recording: RecordingStatus;
   isBusyRecording: boolean;
@@ -72,6 +79,8 @@ interface AudioState {
   loadDevices: () => Promise<void>;
   setSelectedInputId: (id: string) => void;
   setSelectedOutputId: (id: string) => void;
+  setInputChannelMode: (mode: InputChannelMode) => void;
+  setMonitorInputEnabled: (enabled: boolean) => Promise<void>;
   startRecording: () => Promise<void>;
   stopRecording: () => Promise<void>;
   importPaths: (paths: string[]) => Promise<void>;
@@ -86,6 +95,9 @@ const IDLE_RECORDING: RecordingStatus = {
   device_name: null,
   sample_rate: null,
   channels: null,
+  hw_channels: null,
+  channel_mode: null,
+  monitor_enabled: false,
   output_path: null,
   started_at_ms: null,
 };
@@ -94,6 +106,8 @@ export const useAudioStore = create<AudioState>((set, get) => ({
   devices: null,
   selectedInputId: "",
   selectedOutputId: "",
+  inputChannelMode: "auto",
+  monitorInputEnabled: false,
   devicesLoading: false,
   recording: IDLE_RECORDING,
   isBusyRecording: false,
@@ -143,19 +157,47 @@ export const useAudioStore = create<AudioState>((set, get) => ({
 
   setSelectedInputId: (id) => set({ selectedInputId: id }),
   setSelectedOutputId: (id) => set({ selectedOutputId: id }),
+  setInputChannelMode: (mode) => set({ inputChannelMode: mode }),
+
+  setMonitorInputEnabled: async (enabled) => {
+    set({ monitorInputEnabled: enabled });
+    if (get().recording.is_recording) {
+      try {
+        const next = await invoke<RecordingStatus>("set_recording_monitor", {
+          enabled,
+        });
+        set({ recording: next, monitorInputEnabled: next.monitor_enabled });
+      } catch (err) {
+        set({
+          monitorInputEnabled: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  },
 
   startRecording: async () => {
-    const { selectedInputId, isBusyRecording, recording } = get();
+    const {
+      selectedInputId,
+      selectedOutputId,
+      inputChannelMode,
+      monitorInputEnabled,
+      isBusyRecording,
+      recording,
+    } = get();
     if (isBusyRecording || recording.is_recording) return;
 
     set({ isBusyRecording: true, error: null, notice: null });
     try {
       const next = await invoke<RecordingStatus>("start_recording", {
         deviceId: selectedInputId || null,
+        channelMode: inputChannelMode,
+        monitorEnabled: monitorInputEnabled,
+        monitorDeviceId: selectedOutputId || null,
       });
       set({
         recording: next,
-        notice: `Grabando desde ${next.device_name ?? "micrófono"} a ${next.sample_rate ?? 48000} Hz (32-bit float)`,
+        notice: `Grabando desde ${next.device_name ?? "micrófono"} a ${next.sample_rate ?? 48000} Hz (${next.channels ?? 1}ch, 32-bit float)`,
       });
     } catch (err) {
       set({

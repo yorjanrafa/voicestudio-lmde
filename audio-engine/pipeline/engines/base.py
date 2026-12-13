@@ -4,18 +4,30 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import math
+import threading
 from typing import Callable, Literal
 
 import numpy as np
 from pydantic import BaseModel, Field
 from scipy import signal
 
-AiModelId = Literal["none", "deepfilter3", "resemble_enhance"]
+AiModelId = Literal[
+    "none",
+    "deepfilter3",
+    "fastenhancer_48k",
+    "mossformer2_48k",
+    "lavasr_bwe",
+    "resemble_enhance",
+]
 ProgressCallback = Callable[[int, str, str], None]
 
 
+class JobCancelledError(Exception):
+    """Raised cleanly when the active processing job is cancelled cooperatively."""
+
+
 class AiRestoreParams(BaseModel):
-    """Configuration for multi-model neural speech restoration (Phase 3)."""
+    """Configuration for multi-model neural speech restoration (Phase 3 / v2 CPU-first)."""
 
     model: AiModelId = "none"
     dry_wet: float = Field(default=0.95, ge=0.0, le=1.0)
@@ -25,16 +37,21 @@ class AiRestoreParams(BaseModel):
     pre_condition_ai: bool = True
     post_ai_expander: bool = True
 
+    # Modular CPU-fast dereverb (NARA-WPE) & high-band extension (LavaSR v2)
+    wpe_dereverb: bool = False
+    bwe_post_enhance: bool = False
+    lavasr_cutoff_hz: float = Field(default=3800.0, ge=2000.0, le=8000.0)
+
     # DeepFilterNet 3 options
     deepfilter_post_filter: bool = True
 
     # Resemble Enhance critical hyperparameters
-    resemble_denoise_only: bool = False
-    resemble_nfe: int = Field(default=32, ge=8, le=64)
-    resemble_tau: float = Field(default=0.35, ge=0.0, le=1.0)
+    resemble_denoise_only: bool = True
+    resemble_nfe: int = Field(default=16, ge=8, le=64)
+    resemble_tau: float = Field(default=0.30, ge=0.0, le=1.0)
 
     # Overlap-add chunking for multi-hour podcasts without exhausting RAM/VRAM
-    chunk_seconds: float = Field(default=20.0, ge=15.0, le=30.0)
+    chunk_seconds: float = Field(default=15.0, ge=10.0, le=30.0)
     overlap_seconds: float = Field(default=1.0, ge=0.25, le=2.0)
 
 
@@ -200,8 +217,12 @@ class AudioEnhancer(ABC):
         sample_rate: int,
         params: AiRestoreParams,
         progress_cb: ProgressCallback | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> np.ndarray:
-        """Run overlap-add windowed inference (15-30s chunks, 1s crossfade) over arbitrarily long audio."""
+        """Run overlap-add windowed inference (10-30s chunks, 1s crossfade) over arbitrarily long audio."""
+        if cancel_event is not None and cancel_event.is_set():
+            raise JobCancelledError("Procesamiento cancelado por el usuario.")
+
         if audio_2d.ndim == 1:
             audio_2d = audio_2d[:, np.newaxis]
 
@@ -221,11 +242,13 @@ class AudioEnhancer(ABC):
         if total_frames <= chunk_frames:
             if progress_cb:
                 progress_cb(
-                    40,
+                    32,
                     "ai_restore",
                     f"Ejecutando {self.display_name} (ventana única)…",
                 )
             wet = self.process_chunk(dry, sample_rate, params)
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCancelledError("Procesamiento cancelado por el usuario.")
             return mix_dry_wet_phase_aligned(
                 dry, wet, params.dry_wet, sample_rate, preserves_phase=phase_coherent
             )
@@ -249,19 +272,32 @@ class AudioEnhancer(ABC):
 
         total_chunks = len(starts)
         for idx, start in enumerate(starts):
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCancelledError("Procesamiento cancelado por el usuario.")
+
             end = min(total_frames, start + chunk_frames)
             chunk = dry[start:end]
             chunk_len = end - start
 
             if progress_cb:
-                pct = 24 + int(((idx + 0.5) / total_chunks) * 44)
+                pct_start = 22 + int((idx / total_chunks) * 46)
                 progress_cb(
-                    pct,
+                    pct_start,
                     "ai_restore",
-                    f"{self.display_name}: bloque {idx + 1}/{total_chunks}",
+                    f"{self.display_name}: procesando bloque {idx + 1}/{total_chunks}…",
                 )
 
             wet_chunk = self.process_chunk(chunk, sample_rate, params)
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCancelledError("Procesamiento cancelado por el usuario.")
+
+            if progress_cb:
+                pct_done = 22 + int(((idx + 1) / total_chunks) * 46)
+                progress_cb(
+                    pct_done,
+                    "ai_restore",
+                    f"{self.display_name}: bloque {idx + 1}/{total_chunks} completado",
+                )
             if wet_chunk.shape[0] > chunk_len:
                 wet_chunk = wet_chunk[:chunk_len]
             elif wet_chunk.shape[0] < chunk_len:

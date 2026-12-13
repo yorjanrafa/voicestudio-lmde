@@ -32,6 +32,26 @@
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/icon.png"
-    ]
+    ],
+    "resources": {
+      "../audio-engine/server.py": "audio-engine/server.py",
+      "../audio-engine/pyproject.toml": "audio-engine/pyproject.toml",
+      "../audio-engine/uv.lock": "audio-engine/uv.lock",
+      "../audio-engine/pipeline": "audio-engine/pipeline",
+      "../audio-engine/presets": "audio-engine/presets"
+    },
+    "linux": {
+      "deb": {
+        "depends": [
+          "ffmpeg",
+          "libsndfile1",
+          "libpipewire-0.3-0",
+          "python3",
+          "python3-venv"
+        ],
+        "section": "sound",
+        "priority": "optional"
+      }
+    }
   }
 }

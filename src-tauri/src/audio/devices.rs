@@ -119,6 +119,27 @@ pub fn list_audio_devices() -> Result<AudioDevicesSnapshot, String> {
     })
 }
 
+fn find_device_by_id_or_name<I>(devices: I, target: &str) -> Option<Device>
+where
+    I: Iterator<Item = Device>,
+{
+    let mut fallback_match: Option<Device> = None;
+    for dev in devices {
+        let id_str = dev.id().map(|id| id.to_string()).unwrap_or_default();
+        let desc_name = dev
+            .description()
+            .map(|d| d.name().to_string())
+            .unwrap_or_default();
+        if id_str == target || desc_name == target {
+            return Some(dev);
+        }
+        if fallback_match.is_none() && (id_str.contains(target) || desc_name.contains(target)) {
+            fallback_match = Some(dev);
+        }
+    }
+    fallback_match
+}
+
 pub fn resolve_input_device(host: &Host, requested_id: Option<&str>) -> Result<Device, String> {
     let is_pw_host = host.id() == HostId::PipeWire;
 
@@ -128,27 +149,10 @@ pub fn resolve_input_device(host: &Host, requested_id: Option<&str>) -> Result<D
                 return Ok(dev);
             }
         }
-
-        let mut fallback_match: Option<Device> = None;
         if let Ok(devices) = host.input_devices() {
-            for dev in devices {
-                let id_str = dev.id().map(|id| id.to_string()).unwrap_or_default();
-                let desc_name = dev
-                    .description()
-                    .map(|d| d.name().to_string())
-                    .unwrap_or_default();
-                if id_str == target || desc_name == target {
-                    return Ok(dev);
-                }
-                if fallback_match.is_none()
-                    && (id_str.contains(target) || desc_name.contains(target))
-                {
-                    fallback_match = Some(dev);
-                }
+            if let Some(dev) = find_device_by_id_or_name(devices, target) {
+                return Ok(dev);
             }
-        }
-        if let Some(dev) = fallback_match {
-            return Ok(dev);
         }
         return Err(format!(
             "No se encontró el dispositivo de entrada '{target}'."
@@ -186,36 +190,45 @@ pub fn resolve_input_device(host: &Host, requested_id: Option<&str>) -> Result<D
     Err("No hay micrófonos o dispositivos de entrada de audio disponibles.".to_string())
 }
 
-pub fn pick_best_input_config(
-    device: &Device,
-    is_pw_host: bool,
-) -> Result<(StreamConfig, SampleFormat), String> {
-    let ranges: Vec<SupportedStreamConfigRange> = device
-        .supported_input_configs()
-        .map_err(|e| {
-            format!("No se pudieron consultar los formatos soportados del dispositivo: {e}")
-        })?
-        .collect();
-
-    if ranges.is_empty() {
-        let fallback = device.default_input_config().map_err(|e| {
-            format!("El dispositivo no expone configuraciones de entrada válidas: {e}")
-        })?;
-        let fmt = fallback.sample_format();
-        return Ok((fallback.into(), fmt));
+pub fn resolve_output_device(host: &Host, requested_id: Option<&str>) -> Result<Device, String> {
+    if let Some(target) = requested_id.filter(|s| !s.trim().is_empty()) {
+        if let Ok(parsed_id) = DeviceId::from_str(target) {
+            if let Some(dev) = host.device_by_id(&parsed_id) {
+                return Ok(dev);
+            }
+        }
+        if let Ok(devices) = host.output_devices() {
+            if let Some(dev) = find_device_by_id_or_name(devices, target) {
+                return Ok(dev);
+            }
+        }
+        return Err(format!(
+            "No se encontró el dispositivo de salida '{target}'."
+        ));
     }
 
-    let prefer_mono = is_pw_host
-        || device
-            .description()
-            .map(|d| is_pipewire_name(d.name()))
-            .unwrap_or(false);
+    if let Some(default_dev) = host.default_output_device() {
+        return Ok(default_dev);
+    }
 
+    if let Ok(mut devices) = host.output_devices() {
+        if let Some(first) = devices.next() {
+            return Ok(first);
+        }
+    }
+
+    Err("No hay dispositivos de salida de audio disponibles.".to_string())
+}
+
+fn score_stream_config(
+    ranges: Vec<SupportedStreamConfigRange>,
+    preferred_channels: u16,
+) -> Option<(StreamConfig, SampleFormat)> {
     let mut best: Option<(i64, StreamConfig, SampleFormat)> = None;
 
     for range in &ranges {
         let channels = range.channels();
-        if channels == 0 || channels > 2 {
+        if channels == 0 || channels > 8 {
             continue;
         }
         let min_r = range.min_sample_rate();
@@ -249,21 +262,19 @@ pub fn pick_best_input_config(
             _ => 10,
         };
 
-        if prefer_mono && channels == 1 {
-            score += 60;
+        if channels == preferred_channels {
+            score += 120;
         } else if channels == 2 {
-            score += 40;
+            score += 50;
         } else if channels == 1 {
-            score += 30;
+            score += 40;
+        } else {
+            score += 15;
         }
 
         let candidate_cfg = range.with_sample_rate(rate);
         let fmt = candidate_cfg.sample_format();
-        let mut stream_cfg: StreamConfig = candidate_cfg.into();
-        // PipeWire mixes/downmixes cleanly to 1ch mono for voice capture.
-        if is_pw_host && stream_cfg.channels == 2 {
-            stream_cfg.channels = 1;
-        }
+        let stream_cfg: StreamConfig = candidate_cfg.into();
 
         if best
             .as_ref()
@@ -273,13 +284,67 @@ pub fn pick_best_input_config(
         }
     }
 
-    if let Some((_, cfg, fmt)) = best {
-        return Ok((cfg, fmt));
+    best.map(|(_, cfg, fmt)| (cfg, fmt))
+}
+
+pub fn pick_best_input_config(
+    device: &Device,
+    is_pw_host: bool,
+    channel_mode: &str,
+) -> Result<(StreamConfig, SampleFormat), String> {
+    let ranges: Vec<SupportedStreamConfigRange> = device
+        .supported_input_configs()
+        .map_err(|e| {
+            format!("No se pudieron consultar los formatos soportados del dispositivo: {e}")
+        })?
+        .collect();
+
+    let max_avail = ranges.iter().map(|r| r.channels()).max().unwrap_or(1);
+    let preferred_channels = match channel_mode {
+        "ch2" | "stereo" if max_avail >= 2 => 2,
+        "ch1" if is_pw_host && max_avail <= 2 => 2.min(max_avail),
+        "ch1" => 1,
+        _ => {
+            if max_avail == 1 {
+                1
+            } else if is_pw_host {
+                2
+            } else {
+                1
+            }
+        }
+    };
+
+    if !ranges.is_empty() {
+        if let Some(best) = score_stream_config(ranges, preferred_channels) {
+            return Ok(best);
+        }
     }
 
     let fallback = device
         .default_input_config()
         .map_err(|e| format!("No se encontró una configuración de captura compatible: {e}"))?;
+    let fmt = fallback.sample_format();
+    Ok((fallback.into(), fmt))
+}
+
+pub fn pick_best_output_config(device: &Device) -> Result<(StreamConfig, SampleFormat), String> {
+    let ranges: Vec<SupportedStreamConfigRange> = device
+        .supported_output_configs()
+        .map_err(|e| {
+            format!("No se pudieron consultar los formatos de salida soportados: {e}")
+        })?
+        .collect();
+
+    if !ranges.is_empty() {
+        if let Some(best) = score_stream_config(ranges, 2) {
+            return Ok(best);
+        }
+    }
+
+    let fallback = device
+        .default_output_config()
+        .map_err(|e| format!("No se encontró una configuración de salida compatible: {e}"))?;
     let fmt = fallback.sample_format();
     Ok((fallback.into(), fmt))
 }

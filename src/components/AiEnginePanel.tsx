@@ -6,7 +6,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import type { CSSProperties } from "react";
-import { useDspStore, type AiModelId } from "../store/dspStore";
+import { useDspStore, type AiModelId, type DownloadableAiModelId } from "../store/dspStore";
 import { useEngineStore } from "../store/engineStore";
 
 function AiSlider({
@@ -66,6 +66,7 @@ function AiSlider({
 export function AiEnginePanel({ engineReady }: { engineReady: boolean }) {
   const hardware = useEngineStore((s) => s.status.health?.hardware ?? null);
   const {
+    uiMode,
     aiModels,
     aiParams,
     downloadingModelId,
@@ -73,23 +74,79 @@ export function AiEnginePanel({ engineReady }: { engineReady: boolean }) {
     progress,
     downloadAiModel,
     updateAiParam,
+    selectAiModel,
   } = useDspStore();
 
   const busy = isProcessing || downloadingModelId !== null;
-  const dfMeta = aiModels.find((m) => m.id === "deepfilter3");
-  const reMeta = aiModels.find((m) => m.id === "resemble_enhance");
+  const cpuOnly = !hardware?.hardware_accel_detected;
 
   const hwBadgeText = hardware
     ? hardware.hardware_accel_detected
       ? `${hardware.backend.toUpperCase()} · ${hardware.device_name}${
           hardware.vram_total_mb ? ` (${hardware.vram_total_mb} MB VRAM)` : ""
         }`
-      : `CPU · ${hardware.cpu_threads} hilos · ${(
+      : `${hardware.openvino_available ? "CPU + OpenVINO" : "CPU"} · ${hardware.cpu_threads} hilos · ${(
           hardware.system_ram_available_mb / 1024
-        ).toFixed(1)} GB RAM disp.`
+        ).toFixed(1)} GB RAM`
     : "Detectando hardware…";
 
-  const selectModel = (model: AiModelId) => updateAiParam("model", model);
+  const selectModel = (model: AiModelId) => selectAiModel(model, cpuOnly);
+
+  const AI_CARDS: Array<{
+    id: AiModelId;
+    title: string;
+    sizeBadge: string;
+    fallbackDesc: string;
+    tag?: string;
+  }> = [
+    {
+      id: "none",
+      title: "Sin IA (Solo DSP)",
+      sizeBadge: "Instantáneo",
+      fallbackDesc:
+        "Aplica únicamente la cadena DSP Broadcast y normalización EBU R128 sobre micrófonos ya limpios.",
+    },
+    {
+      id: "deepfilter3",
+      title: "DeepFilterNet 3",
+      sizeBadge: "8.7 MB",
+      fallbackDesc:
+        "Limpieza rápida (~0.10x RT) de ruido estacionario/no estacionario a 48 kHz.",
+      tag: "CPU Rápido",
+    },
+    {
+      id: "fastenhancer_48k",
+      title: "FastEnhancer-M (ONNX 48k)",
+      sizeBadge: "6.0 MB",
+      fallbackDesc:
+        "Streaming RNNFormer ONNX (~0.50x RT CPU, sin PyTorch): limpieza profunda de ruido y sala.",
+      tag: "Recomendado CPU",
+    },
+    {
+      id: "mossformer2_48k",
+      title: "MossFormer2 SE 48K",
+      sizeBadge: "217 MB",
+      fallbackDesc:
+        "Transformador ONNX + Intel OpenVINO (Apache-2.0) para ruido complejo y salas con eco.",
+      tag: "OpenVINO Pro",
+    },
+    {
+      id: "lavasr_bwe",
+      title: "LavaSR v2 (BWE 48k)",
+      sizeBadge: "54.5 MB",
+      fallbackDesc:
+        "Super-Resolución ultrarrápida (~0.04x RT CPU): restaura agudos/aire perdidos de micros oscuros o Zoom.",
+      tag: "BWE Aire",
+    },
+    {
+      id: "resemble_enhance",
+      title: "Resemble Enhance",
+      sizeBadge: "680 MB",
+      fallbackDesc:
+        "Generativo pesado (CFM + UnivNet). Excelente en GPU; muy lento (~12x RT) en CPU.",
+      tag: "Solo GPU",
+    },
+  ];
 
   return (
     <section
@@ -134,177 +191,135 @@ export function AiEnginePanel({ engineReady }: { engineReady: boolean }) {
         </p>
       )}
 
-      {/* Mutually exclusive AI model selector (3 options as native radio choice cards) */}
+      {/* Mutually exclusive AI model selector rendered uniformly from AI_CARDS */}
       <fieldset className="flex flex-col gap-2.5 border-0 p-0">
         <legend className="mb-1 text-xs font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
           Motor de restauración previo al DSP
         </legend>
 
-        <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
-          {/* Option 0: Bypass AI */}
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+          {AI_CARDS.map((card) => {
+            const meta =
+              card.id === "none"
+                ? undefined
+                : aiModels.find((m) => m.id === card.id);
+            const downloaded = card.id === "none" ? true : Boolean(meta?.downloaded);
+            const radioId = `ai-model-${card.id}`;
+
+            return (
+              <label
+                key={card.id}
+                htmlFor={radioId}
+                className="choice-card flex flex-col justify-between gap-2 rounded-md p-3.5"
+              >
+                <div className="flex flex-col gap-2">
+                  <div className="choice-card-header flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
+                      <input
+                        id={radioId}
+                        type="radio"
+                        name="aiModel"
+                        value={card.id}
+                        checked={aiParams.model === card.id}
+                        disabled={busy}
+                        onChange={() => selectModel(card.id)}
+                        className="choice-radio"
+                      />
+                      <span>{card.title}</span>
+                    </span>
+                    <span
+                      className={`studio-mono inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-semibold ${
+                        card.id === "none"
+                          ? "bg-[var(--bg-console)] text-[var(--text-secondary)]"
+                          : downloaded
+                            ? "bg-[var(--accent-emerald-bg)] text-[var(--accent-emerald)]"
+                            : "bg-[var(--bg-console)] text-[var(--text-secondary)]"
+                      }`}
+                    >
+                      {card.id !== "none" && downloaded ? (
+                        <>
+                          <CheckCircle2 className="size-3" aria-hidden="true" />
+                          <span>Local</span>
+                        </>
+                      ) : card.id !== "none" ? (
+                        <>
+                          <HardDrive className="size-3" aria-hidden="true" />
+                          <span>{card.sizeBadge}</span>
+                        </>
+                      ) : (
+                        <span>{card.sizeBadge}</span>
+                      )}
+                    </span>
+                  </div>
+                  <p className="text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                    {meta?.description ?? card.fallbackDesc}
+                  </p>
+                </div>
+
+                {card.id !== "none" && !downloaded && (
+                  <div className="pt-1">
+                    <button
+                      type="button"
+                      disabled={!engineReady || busy}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        void downloadAiModel(card.id as DownloadableAiModelId);
+                      }}
+                      className="studio-control inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-[11px] font-medium disabled:opacity-50"
+                    >
+                      <Download className="size-3.5" aria-hidden="true" />
+                      <span>
+                        {downloadingModelId === card.id
+                          ? "Descargando…"
+                          : `Descargar (${card.sizeBadge})`}
+                      </span>
+                    </button>
+                  </div>
+                )}
+              </label>
+            );
+          })}
+        </div>
+
+        {/* Cross-cutting fast CPU dereverb & BWE modular toggles */}
+        <div className="mt-1 flex flex-wrap items-center gap-4 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-console)] px-3.5 py-2.5 text-xs">
           <label
-            htmlFor="ai-model-none"
-            className="choice-card flex flex-col justify-between gap-2 rounded-md p-3.5"
+            htmlFor="ai-wpe-dereverb"
+            className="inline-flex cursor-pointer items-center gap-2 text-[var(--text-primary)]"
           >
-            <div className="choice-card-header flex items-center justify-between gap-2">
-              <span className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
+            <input
+              id="ai-wpe-dereverb"
+              type="checkbox"
+              {...({ switch: "" } as Record<string, string>)}
+              checked={aiParams.wpe_dereverb}
+              disabled={busy}
+              onChange={(e) => updateAiParam("wpe_dereverb", e.target.checked)}
+              className="studio-switch"
+            />
+            <span>Pre-Dereverb WPE (~0.05x RT, quita eco de cuarto)</span>
+          </label>
+
+          {aiParams.model !== "none" &&
+            aiParams.model !== "lavasr_bwe" &&
+            aiParams.model !== "resemble_enhance" && (
+              <label
+                htmlFor="ai-bwe-post"
+                className="inline-flex cursor-pointer items-center gap-2 text-[var(--text-primary)]"
+              >
                 <input
-                  id="ai-model-none"
-                  type="radio"
-                  name="aiModel"
-                  value="none"
-                  checked={aiParams.model === "none"}
+                  id="ai-bwe-post"
+                  type="checkbox"
+                  {...({ switch: "" } as Record<string, string>)}
+                  checked={aiParams.bwe_post_enhance}
                   disabled={busy}
-                  onChange={() => selectModel("none")}
-                  className="choice-radio"
+                  onChange={(e) =>
+                    updateAiParam("bwe_post_enhance", e.target.checked)
+                  }
+                  className="studio-switch"
                 />
-                <span>Sin IA (Solo DSP)</span>
-              </span>
-              <span className="studio-mono rounded bg-[var(--bg-console)] px-2 py-0.5 text-[10px] text-[var(--text-secondary)]">
-                Instantáneo
-              </span>
-            </div>
-            <p className="text-[11px] leading-relaxed text-[var(--text-secondary)]">
-              Aplica únicamente la cadena DSP Broadcast y normalización EBU R128
-              sobre micrófonos ya limpios.
-            </p>
-          </label>
-
-          {/* Option 1: DeepFilterNet 3 */}
-          <label
-            htmlFor="ai-model-df3"
-            className="choice-card flex flex-col justify-between gap-2 rounded-md p-3.5"
-          >
-            <div className="flex flex-col gap-2">
-              <div className="choice-card-header flex items-center justify-between gap-2">
-                <span className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
-                  <input
-                    id="ai-model-df3"
-                    type="radio"
-                    name="aiModel"
-                    value="deepfilter3"
-                    checked={aiParams.model === "deepfilter3"}
-                    disabled={busy}
-                    onChange={() => selectModel("deepfilter3")}
-                    className="choice-radio"
-                  />
-                  <span>DeepFilterNet 3</span>
-                </span>
-                <span
-                  className={`studio-mono inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-semibold ${
-                    dfMeta?.downloaded
-                      ? "bg-[var(--accent-emerald-bg)] text-[var(--accent-emerald)]"
-                      : "bg-[var(--bg-console)] text-[var(--text-secondary)]"
-                  }`}
-                >
-                  {dfMeta?.downloaded ? (
-                    <>
-                      <CheckCircle2 className="size-3" aria-hidden="true" />
-                      <span>Local</span>
-                    </>
-                  ) : (
-                    <>
-                      <HardDrive className="size-3" aria-hidden="true" />
-                      <span>8.7 MB</span>
-                    </>
-                  )}
-                </span>
-              </div>
-              <p className="text-[11px] leading-relaxed text-[var(--text-secondary)]">
-                {dfMeta?.description ??
-                  "Limpieza rápida y ultranatural de ruido estacionario/no estacionario a 48 kHz."}
-              </p>
-            </div>
-
-            {!dfMeta?.downloaded && (
-              <div className="pt-1">
-                <button
-                  type="button"
-                  disabled={!engineReady || busy}
-                  onClick={(e) => {
-                    e.preventDefault();
-                    void downloadAiModel("deepfilter3");
-                  }}
-                  className="studio-control inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-[11px] font-medium disabled:opacity-50"
-                >
-                  <Download className="size-3.5" aria-hidden="true" />
-                  <span>
-                    {downloadingModelId === "deepfilter3"
-                      ? "Descargando…"
-                      : "Descargar pesos (8.7 MB)"}
-                  </span>
-                </button>
-              </div>
+                <span>Post-BWE LavaSR v2 (recuperar agudos/aire ~0.04x RT)</span>
+              </label>
             )}
-          </label>
-
-          {/* Option 2: Resemble Enhance */}
-          <label
-            htmlFor="ai-model-resemble"
-            className="choice-card flex flex-col justify-between gap-2 rounded-md p-3.5"
-          >
-            <div className="flex flex-col gap-2">
-              <div className="choice-card-header flex items-center justify-between gap-2">
-                <span className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
-                  <input
-                    id="ai-model-resemble"
-                    type="radio"
-                    name="aiModel"
-                    value="resemble_enhance"
-                    checked={aiParams.model === "resemble_enhance"}
-                    disabled={busy}
-                    onChange={() => selectModel("resemble_enhance")}
-                    className="choice-radio"
-                  />
-                  <span>Resemble Enhance</span>
-                </span>
-                <span
-                  className={`studio-mono inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-semibold ${
-                    reMeta?.downloaded
-                      ? "bg-[var(--accent-emerald-bg)] text-[var(--accent-emerald)]"
-                      : "bg-[var(--bg-console)] text-[var(--text-secondary)]"
-                  }`}
-                >
-                  {reMeta?.downloaded ? (
-                    <>
-                      <CheckCircle2 className="size-3" aria-hidden="true" />
-                      <span>Local</span>
-                    </>
-                  ) : (
-                    <>
-                      <HardDrive className="size-3" aria-hidden="true" />
-                      <span>680 MB</span>
-                    </>
-                  )}
-                </span>
-              </div>
-              <p className="text-[11px] leading-relaxed text-[var(--text-secondary)]">
-                {reMeta?.description ??
-                  "Denoiser + Enhancer generativo: elimina eco de cuarto y reconstruye agudos de estudio."}
-              </p>
-            </div>
-
-            {!reMeta?.downloaded && (
-              <div className="pt-1">
-                <button
-                  type="button"
-                  disabled={!engineReady || busy}
-                  onClick={(e) => {
-                    e.preventDefault();
-                    void downloadAiModel("resemble_enhance");
-                  }}
-                  className="studio-control inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-[11px] font-medium disabled:opacity-50"
-                >
-                  <Download className="size-3.5" aria-hidden="true" />
-                  <span>
-                    {downloadingModelId === "resemble_enhance"
-                      ? "Descargando…"
-                      : "Descargar pesos (680 MB)"}
-                  </span>
-                </button>
-              </div>
-            )}
-          </label>
         </div>
       </fieldset>
 
@@ -327,7 +342,34 @@ export function AiEnginePanel({ engineReady }: { engineReady: boolean }) {
         </div>
       )}
 
-      {aiParams.model !== "none" && (
+      {aiParams.model !== "none" && uiMode === "simple" && (
+        <div className="grid grid-cols-1 gap-4 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-4 md:grid-cols-2">
+          <AiSlider
+            id="ai-intensity"
+            label="Intensidad IA (supresión / lambda)"
+            value={Math.round(aiParams.intensity * 100)}
+            min={0}
+            max={100}
+            step={1}
+            formatted={`${Math.round(aiParams.intensity * 100)}%`}
+            disabled={busy}
+            onChange={(v) => updateAiParam("intensity", v / 100)}
+          />
+          <AiSlider
+            id="ai-dry-wet"
+            label="Dry / Wet (Mezcla limpio/original)"
+            value={Math.round(aiParams.dry_wet * 100)}
+            min={0}
+            max={100}
+            step={1}
+            formatted={`${Math.round(aiParams.dry_wet * 100)}%`}
+            disabled={busy}
+            onChange={(v) => updateAiParam("dry_wet", v / 100)}
+          />
+        </div>
+      )}
+
+      {aiParams.model !== "none" && uiMode === "studio" && (
         <div className="grid grid-cols-1 gap-4 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-4 md:grid-cols-2">
           <fieldset className="flex flex-col gap-3 border-0 p-0">
             <legend className="mb-1 text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)]">
@@ -398,7 +440,7 @@ export function AiEnginePanel({ engineReady }: { engineReady: boolean }) {
               id="ai-chunk-seconds"
               label="Ventana Overlap-Add (1s crossfade)"
               value={aiParams.chunk_seconds}
-              min={15}
+              min={10}
               max={30}
               step={1}
               formatted={`${aiParams.chunk_seconds.toFixed(0)} s`}
@@ -411,7 +453,11 @@ export function AiEnginePanel({ engineReady }: { engineReady: boolean }) {
             <legend className="mb-1 text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)]">
               {aiParams.model === "resemble_enhance"
                 ? "Parámetros Resemble Enhance"
-                : "Opciones DeepFilterNet 3"}
+                : aiParams.model === "lavasr_bwe" || aiParams.bwe_post_enhance
+                  ? "Parámetros BWE & Motor IA"
+                  : aiParams.model === "deepfilter3"
+                    ? "Opciones DeepFilterNet 3"
+                    : "Motor ONNX / OpenVINO CPU"}
             </legend>
 
             {aiParams.model === "resemble_enhance" ? (
@@ -459,17 +505,18 @@ export function AiEnginePanel({ engineReady }: { engineReady: boolean }) {
                   {!hardware?.hardware_accel_detected &&
                   !aiParams.resemble_denoise_only ? (
                     <>
-                      Modo generativo anti-eco activo (CFM + UnivNet con mezcla
-                      espectral y crossfade equal-power). En CPU puede tardar
-                      varios minutos; baja{" "}
-                      <span className="studio-mono text-[var(--text-primary)]">
-                        NFE (16–32)
-                      </span>{" "}
-                      o activa{" "}
+                      Modo generativo completo activo (CFM + UnivNet). En CPU
+                      tarda <strong>~12x el tiempo real</strong> (~12 min por
+                      cada 1 min de audio) y puede sonar sintético si el micro
+                      no capta agudos; activa{" "}
                       <span className="studio-mono text-[var(--text-primary)]">
                         denoise_only
                       </span>{" "}
-                      para pasadas rápidas.
+                      para pasadas rápidas (~1.4x) o prueba{" "}
+                      <span className="studio-mono text-[var(--text-primary)]">
+                        NFE 16 / Tau 0.30
+                      </span>
+                      .
                     </>
                   ) : (
                     <>
@@ -477,13 +524,14 @@ export function AiEnginePanel({ engineReady }: { engineReady: boolean }) {
                       <span className="studio-mono text-[var(--text-primary)]">
                         denoise_only
                       </span>{" "}
-                      limpia el ruido preservando 100% la fase natural de tu voz
-                      sin reconstrucción sintética.
+                      limpia el ruido preservando 100% la fase natural (~1.4x en
+                      CPU). Desactívalo solo si necesitas reconstrucción
+                      generativa anti-eco.
                     </>
                   )}
                 </p>
               </>
-            ) : (
+            ) : aiParams.model === "deepfilter3" ? (
               <>
                 <label
                   htmlFor="ai-deepfilter-post-filter"
@@ -502,17 +550,49 @@ export function AiEnginePanel({ engineReady }: { engineReady: boolean }) {
                     className="studio-switch"
                   />
                 </label>
+                {(aiParams.bwe_post_enhance) && (
+                  <AiSlider
+                    id="ai-lavasr-cutoff"
+                    label="Cruce Linkwitz-Riley BWE (Hz)"
+                    value={aiParams.lavasr_cutoff_hz}
+                    min={2000}
+                    max={8000}
+                    step={100}
+                    formatted={`${aiParams.lavasr_cutoff_hz.toFixed(0)} Hz`}
+                    disabled={busy}
+                    onChange={(v) => updateAiParam("lavasr_cutoff_hz", v)}
+                  />
+                )}
                 <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
                   DeepFilterNet 3 opera nativamente a{" "}
                   <span className="studio-mono text-[var(--text-primary)]">
                     48 kHz
                   </span>{" "}
-                  eliminando ventiladores, tráfico y ruido de micrófono en CPU.
-                  Con{" "}
-                  <span className="studio-mono text-[var(--text-primary)]">
-                    Post-Filter + Dry/Wet 95%
-                  </span>{" "}
-                  logra máxima limpieza sin artefactos robóticos.
+                  eliminando ventiladores, tráfico y ruido de micrófono en CPU (~0.10x RT).
+                </p>
+              </>
+            ) : (
+              <>
+                {(aiParams.model === "lavasr_bwe" || aiParams.bwe_post_enhance) && (
+                  <AiSlider
+                    id="ai-lavasr-cutoff"
+                    label="Cruce Linkwitz-Riley BWE (Hz)"
+                    value={aiParams.lavasr_cutoff_hz}
+                    min={2000}
+                    max={8000}
+                    step={100}
+                    formatted={`${aiParams.lavasr_cutoff_hz.toFixed(0)} Hz`}
+                    disabled={busy}
+                    onChange={(v) => updateAiParam("lavasr_cutoff_hz", v)}
+                  />
+                )}
+                <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
+                  {aiParams.model === "fastenhancer_48k" &&
+                    "FastEnhancer-M (MIT) ejecuta bloques RNNFormer streaming en ONNX Runtime CPU (~0.5x RT, sin PyTorch). Activa WPE si la sala tiene eco marcado."}
+                  {aiParams.model === "mossformer2_48k" &&
+                    "MossFormer2 SE 48K (ClearerVoice Apache-2.0) ejecuta máscaras espectrales de alta fidelidad sobre Intel OpenVINO / ONNX en ventanas de 15 s."}
+                  {aiParams.model === "lavasr_bwe" &&
+                    "LavaSR v2 (Apache-2.0) usa Vocos + Linkwitz-Riley (~0.04x RT CPU) para extender agudos perdidos en micrófonos oscuros o audio de 8–16 kHz."}
                 </p>
               </>
             )}

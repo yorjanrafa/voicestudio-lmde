@@ -368,4 +368,120 @@ body,
     color: CanvasText;
     border-color: CanvasText;
   }
+
+  .studio-tab[aria-selected="true"]::after {
+    border-block-end-color: Highlight;
+  }
+
+  .studio-toolbar-btn[aria-pressed="true"] {
+    background-color: Highlight;
+    color: HighlightText;
+    border-color: Highlight;
+  }
+}
+
+/* Phase 4 Accessible Tabs & Studio Toolbars per modern-web-guidance */
+.studio-tablist {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 0.25rem;
+  overflow-x: auto;
+  scrollbar-width: none;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.studio-tab {
+  position: relative;
+  flex: none;
+  min-block-size: 36px;
+  padding: 0.4rem 0.85rem;
+  background: transparent;
+  border: 0;
+  color: var(--text-secondary);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.studio-tab:focus-visible,
+.studio-toolbar-btn:focus-visible {
+  outline: 2px solid var(--accent-emerald);
+  outline-offset: 2px;
+}
+
+.studio-tab[aria-selected="true"] {
+  color: var(--text-primary);
+}
+
+.studio-tab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  border-block-end: 3px solid var(--accent-emerald);
+}
+
+.studio-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.studio-toolbar-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.studio-toolbar-sep {
+  display: inline-block;
+  inline-size: 1px;
+  block-size: 1.5rem;
+  border-inline-start: 1px solid var(--border-subtle);
+  margin-inline: 0.15rem;
+}
+
+.studio-toolbar-btn {
+  min-inline-size: 32px;
+  min-block-size: 32px;
+  padding: 0.35rem 0.65rem;
+  border: 1px solid var(--border-control);
+  background-color: var(--bg-elevated);
+  color: var(--text-primary);
+  border-radius: 0.375rem;
+  cursor: pointer;
+}
+
+.studio-toolbar-btn[aria-disabled="true"] {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.studio-toolbar-btn[aria-pressed="true"] {
+  border-color: var(--accent-emerald);
+  background-color: var(--accent-emerald-bg);
+  color: var(--accent-emerald);
+  box-shadow: inset 0 0 0 1px var(--accent-emerald);
+}
+
+.studio-toolbar-btn[data-channel="A"][aria-pressed="true"] {
+  border-color: var(--accent-amber);
+  background-color: var(--accent-amber-bg);
+  color: var(--accent-amber);
+  box-shadow: inset 0 0 0 1px var(--accent-amber);
+}
+
+@media (pointer: coarse) {
+  .studio-toolbar-btn,
+  .studio-tab {
+    min-inline-size: 40px;
+    min-block-size: 40px;
+  }
+}
+
+@media (hover: hover) {
+  .studio-toolbar-btn:not([aria-disabled="true"]):hover,
+  .studio-tab:hover {
+    border-color: var(--accent-emerald);
+    color: var(--text-primary);
+  }
 }

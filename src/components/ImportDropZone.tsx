@@ -59,8 +59,21 @@ export function ImportDropZone() {
       title: "Importar audio a VoiceStudio LMDE",
       filters: [
         {
-          name: "Audio compatible",
-          extensions: ["wav", "mp3", "m4a", "flac", "ogg"],
+          name: "Audio y vídeo compatible",
+          extensions: [
+            "wav",
+            "mp3",
+            "m4a",
+            "flac",
+            "ogg",
+            "aac",
+            "mp4",
+            "mkv",
+            "mov",
+            "webm",
+            "opus",
+            "aiff",
+          ],
         },
       ],
     });
@@ -82,19 +95,19 @@ export function ImportDropZone() {
             id="import-heading"
             className="text-sm font-semibold uppercase tracking-wider text-[var(--text-primary)]"
           >
-            Importación y Normalización (<span lang="en">FFmpeg</span>)
+            Importación y Decodificación Nativa (Rust)
           </h2>
         </div>
 
         <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
           Arrastra archivos{" "}
           <span className="studio-mono text-[var(--text-primary)]">
-            .wav, .mp3, .m4a, .flac, .ogg
+            .wav, .mp3, .m4a, .flac, .ogg, .aac, .mp4, .mkv, .mov, .webm
           </span>{" "}
-          a la ventana o selecciónalos manualmente. Si no están en WAV 48 kHz
-          32-bit float, se normalizan en segundo plano a{" "}
+          a la ventana o selecciónalos manualmente. Se decodifican y remuestrean
+          en streaming (Symphonia + Rubato) a WAV 48 kHz 32-bit float en la{" "}
           <span className="studio-mono text-[var(--text-primary)]">
-            /tmp/voicestudio_session/
+            caché XDG de sesión
           </span>
           .
         </p>

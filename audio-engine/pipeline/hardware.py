@@ -7,7 +7,9 @@ from pathlib import Path
 import subprocess
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+from pipeline.onnx_runtime import probe_onnx_runtime
 
 
 class HardwareInfo(BaseModel):
@@ -23,6 +25,9 @@ class HardwareInfo(BaseModel):
     cpu_threads: int
     hardware_accel_detected: bool
     note: str | None = None
+    onnx_providers: list[str] = Field(default_factory=list)
+    openvino_available: bool = False
+    simd_flags: list[str] = Field(default_factory=list)
 
 
 def _read_cpu_model() -> str:
@@ -82,10 +87,14 @@ def configure_torch_runtime(hardware: HardwareInfo) -> None:
 
 
 def detect_hardware() -> HardwareInfo:
-    """Detect NVIDIA CUDA, AMD ROCm, or CPU capabilities and available memory."""
+    """Detect NVIDIA CUDA, AMD ROCm, OpenVINO/ONNX, and CPU capabilities."""
     cpu_threads = os.cpu_count() or 1
     cpu_name = _read_cpu_model()
     ram_total_mb, ram_avail_mb = _read_meminfo_mb()
+    ort_caps = probe_onnx_runtime()
+    onnx_providers: list[str] = list(ort_caps["onnx_providers"])
+    openvino_available = bool(ort_caps["openvino_available"])
+    simd_flags: list[str] = list(ort_caps["simd_flags"])
 
     try:
         import torch
@@ -116,9 +125,17 @@ def detect_hardware() -> HardwareInfo:
                 cpu_threads=cpu_threads,
                 hardware_accel_detected=True,
                 note=None,
+                onnx_providers=onnx_providers,
+                openvino_available=openvino_available,
+                simd_flags=simd_flags,
             )
     except Exception:
         pass
+
+    gpu_note = _probe_unaccelerated_gpu_note()
+    if gpu_note is None and openvino_available:
+        simd_desc = "/".join(simd_flags[:3]).upper() if simd_flags else "CPU"
+        gpu_note = f"ONNX Runtime + Intel OpenVINO ({simd_desc}) activos para IA rápida en CPU."
 
     return HardwareInfo(
         backend="cpu",
@@ -130,5 +147,8 @@ def detect_hardware() -> HardwareInfo:
         system_ram_available_mb=ram_avail_mb,
         cpu_threads=cpu_threads,
         hardware_accel_detected=False,
-        note=_probe_unaccelerated_gpu_note(),
+        note=gpu_note,
+        onnx_providers=onnx_providers,
+        openvino_available=openvino_available,
+        simd_flags=simd_flags,
     )
